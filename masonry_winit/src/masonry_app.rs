@@ -993,8 +993,13 @@ impl MasonryAppInner {
         render_cx.on_window_resize_state_change(device_handle, surface, true);
 
         // The window might have been resized, make sure the surface dimensions match.
-        if surface.config.width != size.width || surface.config.height != size.height {
+        surface.reconfigured = surface.suboptimal;
+        if surface.suboptimal
+            || surface.config.width != size.width
+            || surface.config.height != size.height
+        {
             render_cx.resize_surface(device_handle, surface, size.width, size.height);
+            surface.suboptimal = false;
         }
 
         surface
@@ -1011,12 +1016,19 @@ impl MasonryAppInner {
         let mut reconfigured = false;
         loop {
             match surface.surface.get_current_texture() {
-                // TODO: in case of `Suboptimal`, wgpu recommends reconfiguring the surface. We
-                // could consider adding a `RenderSurface::needs_reconfigure` flag, set it in
-                // case of `Suboptimal`, and reconfigure before the next acquire.
-                CurrentSurfaceTexture::Success(texture)
-                | CurrentSurfaceTexture::Suboptimal(texture) => {
+                CurrentSurfaceTexture::Success(texture) => {
                     surface.retrying_timeout = false;
+                    return Some(texture);
+                }
+                CurrentSurfaceTexture::Suboptimal(texture) => {
+                    surface.retrying_timeout = false;
+                    // Reconfigure before the next acquisition, once this texture is gone.
+                    surface.suboptimal = true;
+                    // Request one follow-up frame. If the reconfigured surface is
+                    // also suboptimal, wait for a normal redraw.
+                    if !surface.reconfigured {
+                        window.handle.request_redraw();
+                    }
                     return Some(texture);
                 }
                 CurrentSurfaceTexture::Outdated if !reconfigured => {
