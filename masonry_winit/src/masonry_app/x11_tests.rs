@@ -357,7 +357,13 @@ impl Probe {
             };
             if case == Case::Submit {
                 // Trigger a real validation error during renderer submission.
-                gpu.surfaces[&handle].intermediate.view.texture().destroy();
+                gpu.surfaces[&handle]
+                    .intermediate
+                    .as_ref()
+                    .unwrap()
+                    .view
+                    .texture()
+                    .destroy();
             } else {
                 // Drain prior work on the healthy test device so the next
                 // submission deterministically fires the injected callback.

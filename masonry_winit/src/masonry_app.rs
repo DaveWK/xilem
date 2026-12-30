@@ -77,6 +77,9 @@ pub struct MasonryAppParams {
     /// The alpha encoding written by the texture renderer.
     pub renderer_alpha_type: ImageAlphaType,
 
+    /// Whether the texture renderer may draw directly into surface images.
+    pub direct_surface_rendering: bool,
+
     clipboard_factory: Option<ClipboardFactory>,
     on_cpu_fallback: Option<FallbackCallback>,
 }
@@ -405,6 +408,25 @@ impl MasonryAppParams {
         self
     }
 
+    /// Allow rendering directly into compatible surface images.
+    ///
+    /// By default Masonry supplies an intermediate texture. Enable this only
+    /// for renderers that can overwrite an entire single-sample
+    /// [`wgpu::TextureFormat::Rgba8Unorm`] view with only
+    /// [`wgpu::TextureUsages::RENDER_ATTACHMENT`] usage. They must submit
+    /// their work before returning and must not retain the view. Classic
+    /// Vello needs a storage texture and must leave this disabled.
+    ///
+    /// Opting in moves surface acquisition before rendering, including
+    /// under the recovery policies. Masonry still uses an intermediate
+    /// texture if the surface requires format or alpha conversion. Set
+    /// [`Self::with_renderer_alpha_type`] to match the renderer's output.
+    /// Software rendering is unaffected.
+    pub fn with_direct_surface_rendering(mut self, enabled: bool) -> Self {
+        self.direct_surface_rendering = enabled;
+        self
+    }
+
     /// Install a clipboard for all windows.
     ///
     /// The factory receives the event loop's owned display once the first
@@ -443,6 +465,7 @@ impl Debug for MasonryAppParams {
             .field("memory_hints", &self.memory_hints)
             .field("renderer_policy", &self.renderer_policy)
             .field("renderer_alpha_type", &self.renderer_alpha_type)
+            .field("direct_surface_rendering", &self.direct_surface_rendering)
             .finish_non_exhaustive()
     }
 }
@@ -456,6 +479,7 @@ impl Default for MasonryAppParams {
             memory_hints: wgpu::MemoryHints::default(),
             renderer_policy: RendererPolicy::default(),
             renderer_alpha_type: ImageAlphaType::Alpha,
+            direct_surface_rendering: false,
             clipboard_factory: None,
             on_cpu_fallback: None,
         }
@@ -1482,9 +1506,9 @@ impl GpuBackend {
             // A bounded repair can replace the surface and its intermediate
             // texture. Retain a prepainted view rather than replaying the source.
             if cx.paint_before_acquire() && rendered.is_none() {
-                let view = &surface.intermediate.view;
-                paint(view)?;
-                rendered = Some(view.clone());
+                let target = surface.intermediate.as_ref().expect("offscreen renderer");
+                paint(&target.view)?;
+                rendered = Some(target.view.clone());
             }
             use wgpu::CurrentSurfaceTexture as Current;
             let texture = cx.checked(&device.device, Stage::Acquire, || {
@@ -1521,14 +1545,22 @@ impl GpuBackend {
         // Reconfigure before the next acquisition, once this texture is gone.
         surface.retrying_timeout = false;
         surface.reconfigure = suboptimal;
-        let target = &surface.intermediate;
-        let view = if let Some(view) = &rendered {
-            view
+        if let Some(target) = &surface.intermediate {
+            let view = if let Some(view) = &rendered {
+                view
+            } else {
+                paint(&target.view)?;
+                &target.view
+            };
+            Self::blit(cx, device, target, view, &texture.texture)?;
         } else {
-            paint(&target.view)?;
-            &target.view
-        };
-        Self::blit(cx, device, target, view, &texture.texture)?;
+            let view = cx.checked(&device.device, Stage::Target, || {
+                texture
+                    .texture
+                    .create_view(&wgpu::TextureViewDescriptor::default())
+            })?;
+            paint(&view)?;
+        }
         Self::present_surface(cx, device, texture, &window.handle)?;
         // Request one follow-up for a usable but suboptimal texture. If the
         // replacement is also suboptimal, wait for a normal redraw.

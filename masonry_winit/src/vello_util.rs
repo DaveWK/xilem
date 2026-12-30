@@ -35,6 +35,7 @@ struct DeviceOptions {
     requested_limits: WgpuLimits,
     memory_hints: MemoryHints,
     renderer_premultiplied: bool,
+    direct_surface: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -44,10 +45,8 @@ pub(crate) struct DeviceHandle {
     pub(crate) queue: Queue,
 }
 
-/// The texture that a renderer draws into, and the resources to copy it to the surface.
-///
-/// Renderers can need texture usages beyond a color attachment, and the
-/// surface can require a conversion.
+/// Resources used only when the surface requires a conversion or a renderer
+/// needs texture usages beyond a color attachment.
 #[derive(Debug)]
 pub(crate) struct BlitTarget {
     pub(crate) view: TextureView,
@@ -60,7 +59,7 @@ pub(crate) struct BlitTarget {
 pub(crate) struct RenderSurface {
     pub(crate) surface: Surface<'static>,
     pub(crate) config: SurfaceConfiguration,
-    pub(crate) intermediate: BlitTarget,
+    pub(crate) intermediate: Option<BlitTarget>,
     pub(crate) reconfigure: bool,
     pub(crate) retrying_timeout: bool,
     #[cfg(target_os = "macos")]
@@ -101,11 +100,30 @@ impl From<&MasonryAppParams> for DeviceOptions {
             memory_hints: params.memory_hints.clone(),
             renderer_premultiplied: params.renderer_alpha_type
                 == ImageAlphaType::AlphaPremultiplied,
+            direct_surface: params.direct_surface_rendering,
         }
     }
 }
 
 impl DeviceOptions {
+    fn can_render_directly(
+        &self,
+        formats: &[TextureFormat],
+        transparent: bool,
+        alpha: CompositeAlphaMode,
+    ) -> bool {
+        use CompositeAlphaMode::{Opaque, PostMultiplied, PreMultiplied};
+
+        // Opaque composition ignores alpha, so premultiplied RGB already
+        // matches the blitter's result over black. Avoid guessing for Inherit.
+        self.direct_surface
+            && formats.contains(&TextureFormat::Rgba8Unorm)
+            && matches!(
+                (self.renderer_premultiplied, transparent, alpha),
+                (true, false, Opaque) | (true, true, PreMultiplied) | (false, true, PostMultiplied)
+            )
+    }
+
     // Prefer an explicit mode matching the renderer. WGPU's Auto only
     // considers Opaque and Inherit, neither guarantees transparency.
     fn surface_alpha(
@@ -151,10 +169,11 @@ impl DeviceOptions {
 }
 
 impl RenderContext {
-    // Submit the frame before acquiring an image, so that a failed submission
-    // never leaves one behind.
+    // Opted-in renderers can submit with an acquired image. Use that
+    // ordering even if a surface needs conversion: repair can change its
+    // format, and a frame source can only be consumed once.
     pub(crate) fn paint_before_acquire(&self) -> bool {
-        self.loss.is_some()
+        self.loss.is_some() && !self.options.direct_surface
     }
 
     // Keep error scopes local to renderer operations. WGPU reports device
@@ -246,8 +265,15 @@ impl RenderContext {
             tracing::warn!(?alpha_mode, "No transparent surface mode available");
         }
         let device = &device_handle.device;
-        let format = surface_format(&capabilities.formats)?;
-        tracing::debug!(?format, ?alpha_mode, "Masonry surface target");
+        let direct =
+            self.options
+                .can_render_directly(&capabilities.formats, transparent, alpha_mode);
+        let format = if direct {
+            TextureFormat::Rgba8Unorm
+        } else {
+            surface_format(&capabilities.formats)?
+        };
+        tracing::debug!(?format, ?alpha_mode, direct, "Masonry surface target");
         let config = SurfaceConfiguration {
             usage: TextureUsages::RENDER_ATTACHMENT,
             format,
@@ -260,20 +286,24 @@ impl RenderContext {
             color_space: wgpu::SurfaceColorSpace::Auto,
         };
         self.configure_surface(device, &surface, &config)?;
-        let blitter = self.checked(device, Stage::Blitter, || {
-            blit::Blitter::new(
-                device,
-                format,
-                self.options.renderer_premultiplied,
-                transparent,
-                alpha_mode,
-            )
-        })?;
-        let (view, binding) = self.create_targets(width, height, device, &blitter)?;
-        let intermediate = BlitTarget {
-            view,
-            blitter,
-            binding,
+        let intermediate = if direct {
+            None
+        } else {
+            let blitter = self.checked(device, Stage::Blitter, || {
+                blit::Blitter::new(
+                    device,
+                    format,
+                    self.options.renderer_premultiplied,
+                    transparent,
+                    alpha_mode,
+                )
+            })?;
+            let (view, binding) = self.create_targets(width, height, device, &blitter)?;
+            Some(BlitTarget {
+                view,
+                blitter,
+                binding,
+            })
         };
 
         Ok(RenderSurface {
@@ -299,9 +329,10 @@ impl RenderContext {
         surface.config.width = width;
         surface.config.height = height;
         self.configure_surface(&device_handle.device, &surface.surface, &surface.config)?;
-        let target = &mut surface.intermediate;
-        (target.view, target.binding) =
-            self.create_targets(width, height, &device_handle.device, &target.blitter)?;
+        if let Some(target) = &mut surface.intermediate {
+            (target.view, target.binding) =
+                self.create_targets(width, height, &device_handle.device, &target.blitter)?;
+        }
         Ok(())
     }
 
@@ -553,6 +584,30 @@ mod tests {
             options.surface_alpha(true, &[PostMultiplied]).unwrap(),
             PostMultiplied
         );
+    }
+
+    #[test]
+    fn direct_rendering_requires_a_compatible_attachment_and_alpha() {
+        use CompositeAlphaMode::{Auto, Inherit, Opaque, PostMultiplied, PreMultiplied};
+        use TextureFormat::{Bgra8Unorm, Rgba8Unorm, Rgba8UnormSrgb};
+        let mut options = DeviceOptions::default();
+        let rgba = &[Rgba8Unorm];
+        assert!(!options.can_render_directly(rgba, true, PostMultiplied));
+        options.direct_surface = true;
+        assert!(!options.can_render_directly(rgba, false, Opaque));
+        assert!(options.can_render_directly(rgba, true, PostMultiplied));
+        assert!(!options.can_render_directly(rgba, true, PreMultiplied));
+        options.renderer_premultiplied = true;
+        assert!(options.can_render_directly(&[Bgra8Unorm, Rgba8Unorm], false, Opaque));
+        assert!(options.can_render_directly(rgba, true, PreMultiplied));
+        assert!(!options.can_render_directly(&[Bgra8Unorm, Rgba8UnormSrgb], false, Opaque));
+        for mode in [Auto, Inherit, PostMultiplied] {
+            for transparent in [false, true] {
+                assert!(!options.can_render_directly(rgba, transparent, mode));
+            }
+        }
+        assert!(!options.can_render_directly(rgba, false, PreMultiplied));
+        assert!(!options.can_render_directly(rgba, true, Opaque));
     }
 
     #[test]

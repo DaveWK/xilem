@@ -110,7 +110,9 @@ A later operation such as surface acquisition can still fail and trigger fallbac
 A private user event lets the first CPU frame commit even if a failed Wayland presentation blocks normal redraws.
 Windows suspended during recovery get a fresh frame on resume.
 
-Recovery policies skip the blocking device wait and render offscreen before acquiring a swapchain image.
+Recovery policies skip the blocking device wait and normally render offscreen before acquiring a swapchain image.
+Renderers that only require a color attachment can opt into `MasonryAppParams::with_direct_surface_rendering`.
+They acquire before painting and bypass the intermediate texture and blit on compatible surfaces.
 Masonry explicitly destroys the acquired texture after presentation or discard to release Vulkan semaphore references left behind by WGPU 30 on an invalid device.
 This mitigation depends on WGPU's texture cleanup behavior.
 Recovery requires WGPU to report the failure and return control to Masonry.
