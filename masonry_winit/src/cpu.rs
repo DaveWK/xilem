@@ -8,9 +8,9 @@ use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-use imaging::{ImageBufferTarget, ImageRenderer, RenderSource, RgbaImage};
+use imaging::RenderSource;
 use imaging_vello_cpu::VelloCpuRenderer;
-use softbuffer::{Context, Surface};
+use softbutter::{Context, Pixel, Surface};
 use winit::dpi::PhysicalSize;
 use winit::event_loop::OwnedDisplayHandle;
 use winit::window::{Window, WindowId};
@@ -23,7 +23,7 @@ pub(crate) struct CpuBackend {
     surfaces: HashMap<WindowId, Surface<OwnedDisplayHandle, Arc<Window>>>,
     // Only one window paints at a time. Reuse its working storage across windows.
     renderer: VelloCpuRenderer,
-    rgba: RgbaImage,
+    rgba: Vec<u8>,
 }
 
 impl CpuBackend {
@@ -33,7 +33,7 @@ impl CpuBackend {
             retrying: HashSet::new(),
             surfaces: HashMap::new(),
             renderer: VelloCpuRenderer::default(),
-            rgba: RgbaImage::new(0, 0),
+            rgba: Vec::new(),
         }
     }
 
@@ -43,7 +43,9 @@ impl CpuBackend {
 
     #[cfg(all(test, feature = "imaging_vello", target_os = "linux"))]
     pub(crate) fn fetch_pixels(&mut self, id: WindowId) -> Vec<u32> {
-        self.surfaces.get_mut(&id).unwrap().fetch().unwrap()
+        let pixels = self.surfaces.get_mut(&id).unwrap().fetch().unwrap();
+        let rgb = |p: Pixel| u32::from_be_bytes([0, p.r, p.g, p.b]);
+        pixels.into_iter().map(rgb).collect()
     }
 
     pub(crate) fn remove_surface(&mut self, id: WindowId) {
@@ -116,23 +118,30 @@ impl CpuBackend {
             .resize(width, height)
             .map_err(|e| Stage::Configure.failed(e))?;
         // Acquire the presentation buffer before replaying any retained layers.
-        let mut buffer = surface.buffer_mut().map_err(|e| Stage::Acquire.failed(e))?;
+        let mut buffer = surface
+            .next_buffer()
+            .map_err(|e| Stage::Acquire.failed(e))?;
+        // The dimensions and packed byte count were checked before acquiring the buffer.
+        if (buffer.width(), buffer.height()) != (width, height) {
+            return Err(
+                Stage::Target.failed("softbutter size differs from the requested frame size")
+            );
+        }
         rasterize(
             &mut self.renderer,
             &mut self.rgba,
             source,
             size,
-            &mut buffer,
+            buffer.pixel_rows(),
         )?;
         window.pre_present_notify();
         buffer.present().map_err(|e| Stage::Present.failed(e))?;
-        tracing::trace!(?size, "Presented Vello CPU frame via softbuffer");
+        tracing::trace!(?size, "Presented Vello CPU frame via softbutter");
         Ok(Frame::Presented)
     }
 }
 
-// Check Vello CPU's size limits before allocating either target. RgbaImage::resize
-// panics if the packed byte length doesn't fit in a u32 or isize.
+// Check Vello CPU's size limits and the packed byte length before allocating either target.
 fn check_size(size: PhysicalSize<u32>) -> Result<(), &'static str> {
     let valid = u16::try_from(size.width).is_ok()
         && u16::try_from(size.height).is_ok()
@@ -148,35 +157,27 @@ fn check_size(size: PhysicalSize<u32>) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn rasterize(
+// Each row can be longer than the frame is wide. What follows the pixels is padding.
+fn rasterize<'a>(
     renderer: &mut VelloCpuRenderer,
-    rgba: &mut RgbaImage,
+    rgba: &mut Vec<u8>,
     source: &mut dyn RenderSource,
     size: PhysicalSize<u32>,
-    pixels: &mut [u32],
+    rows: impl Iterator<Item = &'a mut [Pixel]>,
 ) -> Result<(), Failure> {
-    rgba.resize(size.width, size.height);
-    if pixels.len() != rgba.data.len() / 4 {
-        return Err(Stage::Target.failed("softbuffer size differs from the requested frame size"));
-    }
+    let row_len = size.width as usize * 4;
+    rgba.resize(row_len * size.height as usize, 0);
     renderer
-        .render_source_into(source, ImageBufferTarget::from_rgba_image(rgba))
+        .render_source_into_premultiplied_rgba8(source, size.width, size.height, rgba)
         .map_err(|e| Stage::Paint.failed(e))?;
-    let (colors, _) = rgba.data.as_chunks::<4>();
-    for (pixel, &[r, g, b, a]) in pixels.iter_mut().zip(colors) {
-        *pixel = opaque_rgb(r, g, b, a);
+    // Premultiplied RGB already represents the result of compositing over
+    // black. Softbutter's opaque surfaces need an opaque alpha channel.
+    for (row, rgba) in rows.zip(rgba.chunks_exact(row_len)) {
+        for (pixel, &[r, g, b, _]) in row.iter_mut().zip(rgba.as_chunks::<4>().0) {
+            *pixel = Pixel::new_rgb(r, g, b);
+        }
     }
     Ok(())
-}
-
-// Imaging returns straight RGBA. Softbuffer needs 0x00RRGGBB, so flatten
-// translucent windows against black, with a fast path for opaque pixels.
-fn opaque_rgb(r: u8, g: u8, b: u8, a: u8) -> u32 {
-    if a == 255 {
-        return u32::from_be_bytes([0, r, g, b]);
-    }
-    let over_black = |c| (u32::from(c) * u32::from(a) + 127) / 255;
-    (over_black(r) << 16) | (over_black(g) << 8) | over_black(b)
 }
 
 #[cfg(test)]
@@ -201,11 +202,44 @@ mod tests {
         assert!(backend.needs_retry(id, &failed));
     }
 
+    const PADDING: Pixel = Pixel::new_rgba(1, 2, 3, 4);
+
     #[test]
-    fn softbuffer_packing_and_transparency() {
-        assert_eq!(opaque_rgb(0x12, 0x34, 0x56, 255), 0x00123456);
-        assert_eq!(opaque_rgb(255, 128, 0, 128), 0x00804000);
-        assert_eq!(opaque_rgb(255, 255, 255, 0), 0);
+    fn packing_transparency_and_padding() {
+        let mut renderer = VelloCpuRenderer::default();
+        let mut rgba = Vec::new();
+        let mut pixels = [PADDING; 10];
+        let mut paint = |sink: &mut dyn PaintSink| {
+            let mut painter = Painter::new(sink);
+            painter.fill_rect(
+                Rect::new(0., 0., 1., 1.),
+                Color::from_rgb8(0x12, 0x34, 0x56),
+            );
+            painter.fill_rect(
+                Rect::new(1., 0., 2., 1.),
+                Color::from_rgba8(255, 128, 0, 128),
+            );
+        };
+        rasterize(
+            &mut renderer,
+            &mut rgba,
+            &mut paint,
+            PhysicalSize::new(3, 2),
+            pixels.chunks_mut(5),
+        )
+        .unwrap();
+        let black = Pixel::new_rgb(0, 0, 0);
+        assert_eq!(
+            pixels[..5],
+            [
+                Pixel::new_rgb(0x12, 0x34, 0x56),
+                Pixel::new_rgb(0x80, 0x40, 0),
+                black,
+                PADDING,
+                PADDING,
+            ]
+        );
+        assert_eq!(pixels[5..], [black, black, black, PADDING, PADDING]);
     }
 
     #[test]
@@ -218,8 +252,8 @@ mod tests {
     #[test]
     fn streamed_frames_replace_pixels_after_resize() {
         let mut renderer = VelloCpuRenderer::default();
-        let mut rgba = RgbaImage::new(0, 0);
-        let mut pixels = [0; 4];
+        let mut rgba = Vec::new();
+        let mut pixels = [PADDING; 4];
         let mut paint = |sink: &mut dyn PaintSink| {
             let mut painter = Painter::new(sink);
             painter.fill_rect(Rect::new(0., 0., 2., 2.), Color::from_rgb8(0, 0, 255));
@@ -230,10 +264,11 @@ mod tests {
             &mut rgba,
             &mut paint,
             PhysicalSize::new(2, 2),
-            &mut pixels,
+            pixels.chunks_mut(2),
         )
         .unwrap();
-        assert_eq!(pixels, [255, 0xff0000, 255, 255]);
+        let blue = Pixel::new_rgb(0, 0, 255);
+        assert_eq!(pixels, [blue, Pixel::new_rgb(255, 0, 0), blue, blue]);
 
         let mut empty = |_: &mut dyn PaintSink| {};
         rasterize(
@@ -241,9 +276,9 @@ mod tests {
             &mut rgba,
             &mut empty,
             PhysicalSize::new(1, 2),
-            &mut pixels[..2],
+            pixels[..2].chunks_mut(1),
         )
         .unwrap();
-        assert_eq!(pixels[..2], [0, 0]);
+        assert_eq!(pixels[..2], [Pixel::new_rgb(0, 0, 0); 2]);
     }
 }
