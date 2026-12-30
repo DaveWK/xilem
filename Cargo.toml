@@ -48,10 +48,11 @@ tree_arena = { version = "0.3.0", path = "tree_arena" }
 include_doc_path = { version = "0.1.0", path = "include_doc_path", package = "linebender_include_doc_path" }
 
 anymore = "1.0.0"
-imaging = { version = "0.0.3" }
-imaging_wgpu = { version = "0.0.4" }
-imaging_vello = { version = "0.0.4" }
-imaging_vello_cpu = { version = "0.0.4" }
+imaging = { git = "https://github.com/DaveWK/imaging.git", rev = "9e2c8f3893d9357a51fae961e1a6b577da1710a9" }
+imaging_wgpu = { git = "https://github.com/DaveWK/imaging.git", rev = "9e2c8f3893d9357a51fae961e1a6b577da1710a9" }
+imaging_vello = { git = "https://github.com/DaveWK/imaging.git", rev = "9e2c8f3893d9357a51fae961e1a6b577da1710a9" }
+imaging_vello_cpu = { git = "https://github.com/DaveWK/imaging.git", rev = "9e2c8f3893d9357a51fae961e1a6b577da1710a9" }
+imaging_vello_gpu = { git = "https://github.com/DaveWK/imaging.git", rev = "9e2c8f3893d9357a51fae961e1a6b577da1710a9" }
 wgpu = "30.0.1"
 kurbo = "0.13.1"
 parley = "0.12.0"
@@ -152,3 +153,13 @@ inherits = "dev"
 debug = 0 # Don't compile debug info to reduce compilation artifact size for cache benefits.
 [profile.ci.package."*"]
 debug-assertions = true # Keep always on for dependencies for cache reuse.
+
+[patch.crates-io]
+imaging = { git = "https://github.com/DaveWK/imaging.git", rev = "9e2c8f3893d9357a51fae961e1a6b577da1710a9" }
+imaging_wgpu = { git = "https://github.com/DaveWK/imaging.git", rev = "9e2c8f3893d9357a51fae961e1a6b577da1710a9" }
+imaging_vello = { git = "https://github.com/DaveWK/imaging.git", rev = "9e2c8f3893d9357a51fae961e1a6b577da1710a9" }
+imaging_vello_cpu = { git = "https://github.com/DaveWK/imaging.git", rev = "9e2c8f3893d9357a51fae961e1a6b577da1710a9" }
+glifo = { git = "https://github.com/DaveWK/vello.git", rev = "8c1ebf1cb4cc9d105344dcbe2267def24c5e8fbb" }
+vello_common = { git = "https://github.com/DaveWK/vello.git", rev = "8c1ebf1cb4cc9d105344dcbe2267def24c5e8fbb" }
+vello_cpu = { git = "https://github.com/DaveWK/vello.git", rev = "8c1ebf1cb4cc9d105344dcbe2267def24c5e8fbb" }
+winit = { git = "https://github.com/DaveWK/winit.git", rev = "8ffb5215a093f181a6f398c30cf5cbdb9886fa84" }

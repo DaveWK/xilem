@@ -20,8 +20,8 @@ cargo-args = ["-Zunstable-options", "-Zrustdoc-scrape-examples"]
 [features]
 default = ["imaging_vello"]
 imaging_vello = ["dep:imaging_vello"]
-# Set MASONRY_FORCE_CPU=1 to use Vello CPU and softbuffer for native windows.
-cpu = ["dep:imaging_vello_cpu", "dep:softbuffer"]
+# Set MASONRY_FORCE_CPU=1 to use Vello CPU and softbutter for native windows.
+cpu = ["dep:imaging_vello_cpu", "dep:softbutter"]
 # Enables tracing using tracy if the default Masonry tracing is used.
 # https://github.com/wolfpld/tracy can be connected to when this feature is enabled.
 tracy = ["dep:tracing-tracy", "masonry_core/tracy"]
@@ -45,7 +45,7 @@ copypasta = "0.10.2"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 imaging_vello_cpu = { workspace = true, optional = true }
-softbuffer = { version = "0.4.8", optional = true, default-features = false, features = [
+softbutter = { git = "https://github.com/DaveWK/softbutter.git", rev = "9c05a327e0e7d77ef92c88ddd59c9675dc44c338", optional = true, default-features = false, features = [
     "x11",
     "x11-dlopen",
     "wayland",
@@ -71,6 +71,10 @@ wgpu = { workspace = true, features = ["metal"] }
 # but that's only an issue for crater?
 # See https://github.com/rust-lang/cargo/issues/4242
 masonry = { path = "../masonry", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# The split_surface example needs a renderer that can draw into several textures.
+imaging_vello_gpu.workspace = true
 
 [lints]
 workspace = true
