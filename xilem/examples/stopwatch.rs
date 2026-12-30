@@ -220,7 +220,12 @@ fn lap_reset_button(data: &mut Stopwatch) -> impl WidgetView<Stopwatch> + use<> 
 }
 
 pub(crate) fn run(event_loop: EventLoopBuilder) -> Result<(), EventLoopError> {
-    let tree = Tree::from_str(STOPWATCH_SVG, &usvg::Options::default()).unwrap();
+    let tree = Tree::from_str(
+        STOPWATCH_SVG,
+        &usvg::Options::default(),
+        &usvg::Resolvers::default(),
+    )
+    .unwrap();
     let mut data = Stopwatch {
         active: false,
         added_duration: Duration::ZERO,

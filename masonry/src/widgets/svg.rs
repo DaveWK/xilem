@@ -34,6 +34,9 @@ const SVG_SCALE: f64 = 1.0;
 /// A widget that renders an SVG.
 ///
 /// You can change the sizing of the SVG with the [`ObjectFit`] property.
+///
+/// Text and embedded raster images in SVGs need the `text` and `raster-images` features of
+/// `resvg`, which Masonry doesn't turn on. Text also needs a font resolver when parsing the tree.
 pub struct Svg {
     tree: Arc<Tree>,
     rasterized: Option<ImageBrush>,
@@ -263,7 +266,8 @@ mod tests {
     #[test]
     fn empty_tree() {
         let xml = r#"<svg xmlns="http://www.w3.org/2000/svg"/>"#;
-        let tree = Tree::from_str(xml, &usvg::Options::default()).unwrap();
+        let tree =
+            Tree::from_str(xml, &usvg::Options::default(), &usvg::Resolvers::default()).unwrap();
         let svg = Svg::new(Arc::new(tree)).prepare();
         let mut harness = TestHarness::create(test_property_set(), svg);
         let _ = harness.render();
@@ -332,12 +336,13 @@ mod tests {
         let mut fontdb = Database::new();
         fontdb.load_font_data(ROBOTO.into());
 
-        let opts = usvg::Options {
-            fontdb: Arc::new(fontdb),
-            ..usvg::Options::default()
+        let fonts = usvg::FontdbResolver::new(move || fontdb);
+        let resolvers = usvg::Resolvers {
+            font: &fonts,
+            ..usvg::Resolvers::default()
         };
 
-        let tree = Tree::from_str(xml, &opts).unwrap();
+        let tree = Tree::from_str(xml, &usvg::Options::default(), &resolvers).unwrap();
         let svg = Svg::new(Arc::new(tree)).prepare();
 
         let mut harness = TestHarness::create_with_size(test_property_set(), svg, (852, 320));

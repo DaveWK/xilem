@@ -13,7 +13,7 @@ use crate::demo::{CONTENT_GAP, DemoPage, ShellTags, wrap_in_shell};
 fn tiger() -> Arc<Tree> {
     let svg_bytes = include_bytes!("../assets/tiger.svg");
     let opts = usvg::Options::default();
-    Arc::new(Tree::from_data(svg_bytes, &opts).unwrap())
+    Arc::new(Tree::from_data(svg_bytes, &opts, &usvg::Resolvers::default()).unwrap())
 }
 
 pub(crate) struct SvgDemo {
