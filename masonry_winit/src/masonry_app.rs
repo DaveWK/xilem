@@ -917,6 +917,10 @@ impl MasonryAppInner {
         Self::apply_animations(&mut window.render_root, &mut self.last_anim);
 
         let (visual_layers, tree_update) = window.render_root.redraw();
+        // The render root won't send this update again if the frame is skipped below.
+        if let Some(tree_update) = tree_update {
+            window.accesskit_adapter.update_if_active(|| tree_update);
+        }
 
         let surface = pollster::block_on(surface);
         let Some(surface_texture) =
@@ -945,10 +949,6 @@ impl MasonryAppInner {
         // TODO - Move notify before Self::prepare_present_surface()?
         window.handle.pre_present_notify();
         device_handle.queue.present(surface_texture);
-
-        if let Some(tree_update) = tree_update {
-            window.accesskit_adapter.update_if_active(|| tree_update);
-        }
 
         // Block until texture is presented onscreen.
         {
