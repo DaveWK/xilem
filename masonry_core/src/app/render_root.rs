@@ -694,7 +694,7 @@ impl RenderRoot {
     ///
     /// Returns the current visual-layer plan and, if accessibility is active, a tree update.
     pub fn redraw(&mut self) -> (VisualLayerPlan, Option<TreeUpdate>) {
-        self.run_rewrite_passes();
+        self.rewrite_before_paint();
 
         let access_tree_active = self.global_state.access_tree_active;
 
@@ -960,6 +960,20 @@ impl RenderRoot {
     ///
     /// See the [passes documentation](crate::doc::pass_system) for details.
     pub(crate) fn run_rewrite_passes(&mut self) {
+        self.rewrite_before_paint();
+
+        // We request a redraw if either the render tree or the accessibility
+        // tree needs to be rebuilt. Usually both are rebuilt at the same time.
+        // A redraw will trigger a rebuild of the accessibility tree.
+        if self.root_state().needs_paint || self.needs_accessibility() {
+            self.global_state
+                .emit_signal(RenderRootSignal::RequestRedraw);
+        }
+    }
+
+    // A host already painting this frame consumes pending paint and accessibility
+    // work immediately. Only animations and incomplete rewrites need another frame.
+    fn rewrite_before_paint(&mut self) {
         const REWRITE_PASSES_MAX: usize = 4;
 
         for _ in 0..REWRITE_PASSES_MAX {
@@ -997,14 +1011,6 @@ impl RenderRoot {
         if self.root_state().needs_anim {
             self.global_state
                 .emit_signal(RenderRootSignal::RequestAnimFrame);
-        }
-
-        // We request a redraw if either the render tree or the accessibility
-        // tree needs to be rebuilt. Usually both are rebuilt at the same time.
-        // A redraw will trigger a rebuild of the accessibility tree.
-        if self.root_state().needs_paint || self.needs_accessibility() {
-            self.global_state
-                .emit_signal(RenderRootSignal::RequestRedraw);
         }
 
         if self.global_state.is_ime_active {

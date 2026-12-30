@@ -69,6 +69,51 @@ fn new_widget() {
 }
 
 #[test]
+fn painting_consumes_the_pending_redraw() {
+    use crate::app::RenderRootSignal;
+    use crate::core::WindowEvent;
+
+    let (send, signals) = mpsc::channel();
+    let mut root = RenderRoot::new(
+        SizedBox::empty().prepare(),
+        move |signal| send.send(signal).unwrap(),
+        RenderRootOptions {
+            default_properties: Arc::new(test_property_set()),
+            use_system_fonts: false,
+            size_policy: WindowSizePolicy::User,
+            size: (100, 100).into(),
+            scale_factor: 1.0,
+            test_font: None,
+        },
+    );
+    root.handle_window_event(WindowEvent::AnimFrame(Duration::ZERO));
+    root.handle_window_event(WindowEvent::EnableAccessTree);
+    let _ = root.redraw();
+    signals.try_iter().for_each(drop);
+
+    root.edit_main_subwindow(|mut widget| widget.ctx.request_render());
+    let redraw = || {
+        signals
+            .try_iter()
+            .any(|s| matches!(s, RenderRootSignal::RequestRedraw))
+    };
+    assert!(redraw());
+    let (_, update) = root.redraw();
+    assert!(update.is_some());
+    assert!(!redraw());
+
+    // An animation still needs its next frame even if the current frame was painted.
+    root.edit_main_subwindow(|mut widget| widget.ctx.request_anim_frame());
+    signals.try_iter().for_each(drop);
+    let _ = root.redraw();
+    assert!(
+        signals
+            .try_iter()
+            .any(|s| matches!(s, RenderRootSignal::RequestAnimFrame))
+    );
+}
+
+#[test]
 fn timer_keys_are_local_to_widgets() {
     const TIMER: TimerKey = TimerKey::new(0);
     let target_tag = WidgetTag::named("target");

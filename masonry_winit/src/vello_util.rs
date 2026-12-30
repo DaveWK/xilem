@@ -37,6 +37,7 @@ pub(crate) struct RenderSurface {
     pub(crate) target_texture: Texture,
     pub(crate) target_view: TextureView,
     pub(crate) blitter: TextureBlitter,
+    pub(crate) retrying_timeout: bool,
     #[cfg(target_os = "macos")]
     pub(crate) resizing: bool,
 }
@@ -169,6 +170,7 @@ impl RenderContext {
             target_texture,
             target_view,
             blitter,
+            retrying_timeout: false,
             #[cfg(target_os = "macos")]
             resizing: false,
         };

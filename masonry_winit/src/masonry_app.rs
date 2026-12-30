@@ -970,7 +970,10 @@ impl MasonryAppInner {
                 // could consider adding a `RenderSurface::needs_reconfigure` flag, set it in
                 // case of `Suboptimal`, and reconfigure before the next acquire.
                 CurrentSurfaceTexture::Success(texture)
-                | CurrentSurfaceTexture::Suboptimal(texture) => return Some(texture),
+                | CurrentSurfaceTexture::Suboptimal(texture) => {
+                    surface.retrying_timeout = false;
+                    return Some(texture);
+                }
                 CurrentSurfaceTexture::Outdated if !reconfigured => {
                     let size = window.handle.inner_size();
                     render_cx.resize_surface(device_handle, surface, size.width, size.height);
@@ -981,6 +984,13 @@ impl MasonryAppInner {
                     tracing::debug!(
                         "Skipping frame, swap chain texture not available: '{reason:?}'"
                     );
+                    // A quiet window may have no more input to trigger a paint.
+                    // Give its last update one more chance, without spinning.
+                    if matches!(reason, CurrentSurfaceTexture::Timeout) && !surface.retrying_timeout
+                    {
+                        surface.retrying_timeout = true;
+                        window.handle.request_redraw();
+                    }
                     return None;
                 }
                 other if reconfigured => {
@@ -1010,7 +1020,11 @@ impl MasonryAppInner {
         let last = last_anim.take();
         let elapsed = last.map(|t| now.duration_since(t)).unwrap_or_default();
 
-        render_root.handle_window_event(WindowEvent::AnimFrame(elapsed));
+        // Dispatching an event also schedules a redraw for any outstanding
+        // paint work. The current frame will already consume that work.
+        if render_root.needs_anim() {
+            render_root.handle_window_event(WindowEvent::AnimFrame(elapsed));
+        }
 
         // If this animation will continue, store the time.
         // If a new animation starts, then it will have zero reported elapsed time.
