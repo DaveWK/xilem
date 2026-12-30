@@ -14,12 +14,21 @@ use wgpu::{
 };
 use winit::event_loop::OwnedDisplayHandle;
 
+use crate::MasonryAppParams;
 use crate::app_driver::WgpuLimits;
 
 /// Simple wrapper with convenience methods for Instance.
 #[derive(Debug)]
 pub(crate) struct RenderContext {
     pub(crate) instance: Instance,
+    options: DeviceOptions,
+}
+
+#[derive(Debug, Default)]
+struct DeviceOptions {
+    requested_features: Features,
+    requested_limits: WgpuLimits,
+    memory_hints: MemoryHints,
 }
 
 #[derive(Debug, Clone)]
@@ -56,7 +65,7 @@ pub(crate) enum RenderSurfaceError {
 
 impl RenderContext {
     /// Creates a render context for windows on the given `display`.
-    pub(crate) fn new(display: OwnedDisplayHandle) -> Self {
+    pub(crate) fn new(display: OwnedDisplayHandle, params: &MasonryAppParams) -> Self {
         let backends = wgpu::Backends::from_env().unwrap_or_default();
         let flags = wgpu::InstanceFlags::from_build_config().with_env();
         let backend_options = wgpu::BackendOptions::from_env_or_default();
@@ -68,9 +77,45 @@ impl RenderContext {
             // Some backends require the display to be present, like GLES.
             display: Some(Box::new(display)),
         });
-        Self { instance }
+        Self {
+            instance,
+            options: params.into(),
+        }
     }
+}
 
+impl From<&MasonryAppParams> for DeviceOptions {
+    fn from(params: &MasonryAppParams) -> Self {
+        Self {
+            requested_features: params.requested_features,
+            requested_limits: params.requested_limits.clone(),
+            memory_hints: params.memory_hints.clone(),
+        }
+    }
+}
+
+impl DeviceOptions {
+    fn descriptor(
+        &self,
+        supported_features: Features,
+        adapter_limits: impl FnOnce() -> wgpu::Limits,
+    ) -> wgpu::DeviceDescriptor<'static> {
+        let required_limits = match &self.requested_limits {
+            WgpuLimits::Default => wgpu::Limits::default(),
+            WgpuLimits::Adapter => adapter_limits(),
+            WgpuLimits::Custom(limits) => *limits.clone(),
+        };
+        wgpu::DeviceDescriptor {
+            required_features: supported_features
+                & (Features::CLEAR_TEXTURE | self.requested_features),
+            required_limits,
+            memory_hints: self.memory_hints.clone(),
+            ..Default::default()
+        }
+    }
+}
+
+impl RenderContext {
     /// Creates a new surface for the specified window and dimensions.
     pub(crate) async fn create_surface(
         &mut self,
@@ -252,8 +297,6 @@ impl RenderContext {
     pub(crate) async fn create_device(
         &mut self,
         window: impl Into<wgpu::SurfaceTarget<'static>>,
-        requested_features: &Features,
-        requested_limits: &WgpuLimits,
     ) -> Result<DeviceHandle, RenderSurfaceError> {
         let surface = self
             .instance
@@ -265,25 +308,11 @@ impl RenderContext {
             wgpu::util::initialize_adapter_from_env_or_default(&self.instance, compatible_surface)
                 .await
                 .map_err(|_| RenderSurfaceError::NoCompatibleDevice)?;
-        let supported_features = adapter.features();
-        let required_limits = match &requested_limits {
-            WgpuLimits::Default => wgpu::Limits::default(),
-            WgpuLimits::Adapter => adapter.limits(),
-            WgpuLimits::Custom(limits) => *limits.clone(),
-        };
-
-        let requested_features = Features::CLEAR_TEXTURE | *requested_features;
-        let required_features = supported_features & requested_features;
-
+        let descriptor = self
+            .options
+            .descriptor(adapter.features(), || adapter.limits());
         let (device, queue) = adapter
-            .request_device(&wgpu::DeviceDescriptor {
-                label: None,
-                required_features,
-                required_limits,
-                memory_hints: MemoryHints::default(),
-                trace: wgpu::Trace::Off,
-                experimental_features: wgpu::ExperimentalFeatures::disabled(),
-            })
+            .request_device(&descriptor)
             .await
             .map_err(|_| RenderSurfaceError::NoCompatibleDevice)?;
 
@@ -350,11 +379,32 @@ mod tests {
 
     #[test]
     fn requested_features_are_intersected_with_adapter_features() {
-        let supported = Features::CLEAR_TEXTURE;
-        let options_features = Features::TIMESTAMP_QUERY;
+        let options = DeviceOptions {
+            requested_features: Features::TIMESTAMP_QUERY,
+            ..DeviceOptions::default()
+        };
+        let request = options.descriptor(Features::CLEAR_TEXTURE, wgpu::Limits::default);
+        assert_eq!(request.required_features, Features::CLEAR_TEXTURE);
+    }
 
-        let requested_features = Features::CLEAR_TEXTURE | options_features;
-        let required_features = supported & requested_features;
-        assert_eq!(required_features, Features::CLEAR_TEXTURE);
+    #[test]
+    fn memory_hints_are_independent_of_features_and_limits() {
+        let options = DeviceOptions::default();
+        let request = options.descriptor(Features::empty(), wgpu::Limits::default);
+        assert!(matches!(request.memory_hints, MemoryHints::Performance));
+
+        let options = DeviceOptions::from(
+            &MasonryAppParams::default()
+                .with_memory_hints(MemoryHints::MemoryUsage)
+                .with_wgpu_features(Features::TIMESTAMP_QUERY)
+                .with_wgpu_limits(WgpuLimits::Adapter),
+        );
+        let request = options.descriptor(Features::TIMESTAMP_QUERY, || wgpu::Limits {
+            max_bind_groups: 7,
+            ..wgpu::Limits::default()
+        });
+        assert!(matches!(request.memory_hints, MemoryHints::MemoryUsage));
+        assert_eq!(request.required_limits.max_bind_groups, 7);
+        assert_eq!(request.required_features, Features::TIMESTAMP_QUERY);
     }
 }

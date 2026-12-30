@@ -61,6 +61,9 @@ pub struct MasonryAppParams {
 
     /// WGPU limits strategy used when creating the device.
     pub requested_limits: WgpuLimits,
+
+    /// Memory allocation strategy of the WGPU device.
+    pub memory_hints: wgpu::MemoryHints,
 }
 
 pub(crate) struct MasonryAppInner {
@@ -179,7 +182,7 @@ impl MasonryApp {
         // TODO - Include TextureRender typename in trace.
         tracing::debug!("Selected Masonry Winit render backend");
 
-        let render_cx = RenderContext::new(display);
+        let render_cx = RenderContext::new(display, &params);
 
         let (signal_sender, signal_receiver) = mpsc::channel::<(WindowId, RenderRootSignal)>();
 
@@ -255,6 +258,15 @@ impl MasonryAppParams {
         self.fonts = fonts;
         self
     }
+
+    /// The memory allocation strategy of the WGPU device.
+    ///
+    /// The hint applies to all windows sharing the device and does not impose
+    /// a hard memory limit. The default is [`wgpu::MemoryHints::default`].
+    pub fn with_memory_hints(mut self, hints: wgpu::MemoryHints) -> Self {
+        self.memory_hints = hints;
+        self
+    }
 }
 
 impl Default for MasonryAppParams {
@@ -263,6 +275,7 @@ impl Default for MasonryAppParams {
             fonts: Vec::default(),
             requested_features: Features::empty(),
             requested_limits: WgpuLimits::Default,
+            memory_hints: wgpu::MemoryHints::default(),
         }
     }
 }
@@ -638,11 +651,7 @@ impl MasonryAppInner {
 
         let device_handle = pollster::block_on(
             // Create device using the window's backing surface
-            self.render_cx.create_device(
-                window_handle,
-                &self.init_params.requested_features,
-                &self.init_params.requested_limits,
-            ),
+            self.render_cx.create_device(window_handle),
         )
         .unwrap();
 
