@@ -852,7 +852,11 @@ impl<W: Widget + FromDynWidget + ?Sized> TestHarness<W> {
     }
 
     /// Sets the title of the simulated window.
+    ///
+    /// Like in a real window, it is also the name that assistive technologies get.
     pub fn set_title(&mut self, title: String) {
+        self.render_root.set_title(&title);
+        self.process_signals();
         self.title = title;
     }
 

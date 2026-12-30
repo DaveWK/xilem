@@ -535,6 +535,8 @@ mod tests {
             app.wake_up();
             let id = app.window_ids().next().expect("no window opened");
             assert_eq!(app.window(id, |w| w.title().to_owned()), title);
+            let name = app.window(id, |w| w.access_tree().state().root().label());
+            assert_eq!(name.as_deref(), Some(title));
             app.request_close(id);
             assert_eq!(app.window_ids().count(), 0);
             assert!(!app.exited());

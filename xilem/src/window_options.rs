@@ -209,6 +209,9 @@ impl<State> WindowOptions<State> {
     }
 
     pub(crate) fn rebuild(&self, prev: &Self, window: &mut masonry_winit::Window) {
+        if self.reactive.title != prev.reactive.title {
+            window.set_title(&self.reactive.title);
+        }
         self.rebuild_reactive_window_attributes(prev, window.handle());
         if self.reactive.blur != prev.reactive.blur {
             window.command(crate::WindowCommand::SetBlur(self.reactive.blur));
@@ -220,9 +223,6 @@ impl<State> WindowOptions<State> {
         let current = &self.reactive;
         let prev = &prev.reactive;
 
-        if current.title != prev.title {
-            window.set_title(&current.title);
-        }
         if current.resizable != prev.resizable {
             window.set_resizable(current.resizable);
         }

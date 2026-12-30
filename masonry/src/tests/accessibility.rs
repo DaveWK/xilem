@@ -91,3 +91,30 @@ fn node_local_id_to_u64(node_id: FullNodeId) -> u64 {
     let node_id: u128 = node_id.into();
     (node_id >> 64) as u64
 }
+
+#[test]
+fn window_node_has_the_title() {
+    let tag = WidgetTag::named("child");
+    let child = SizedBox::empty().record().prepare().with_tag(tag);
+    let parent = ModularWidget::new_parent(child).prepare();
+    let name = |harness: &TestHarness<_>| harness.access_tree().state().root().label();
+
+    let mut harness = TestHarness::create(test_property_set(), parent);
+    let _ = harness.render();
+    assert_eq!(name(&harness), None);
+    harness.flush_records_of(tag);
+
+    // A new title only updates the node of the window.
+    for title in ["first", "second"] {
+        harness.set_title(title.to_owned());
+        assert!(harness.render_root().needs_accessibility());
+        let _ = harness.render();
+        assert_eq!(name(&harness).as_deref(), Some(title));
+        assert_none(harness.take_records_of(tag), |r| {
+            matches!(r, Record::Accessibility)
+        });
+    }
+
+    harness.set_title("second".to_owned());
+    assert!(!harness.render_root().needs_accessibility());
+}

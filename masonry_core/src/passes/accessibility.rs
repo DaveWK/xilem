@@ -180,6 +180,9 @@ pub(crate) fn run_accessibility_pass(root: &mut RenderRoot, scale_factor: f64) -
     // (should go hand in hand with introducing support for modal windows?)
     let mut window_node = Node::new(Role::Window);
     window_node.set_children(vec![root.root_id().into()]);
+    if !root.global_state.title.is_empty() {
+        window_node.set_label(root.global_state.title.as_str());
+    }
     tree_update
         .nodes
         .push((root.global_state.window_node_id, window_node));

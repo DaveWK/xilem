@@ -220,6 +220,14 @@ impl Window {
         }
     }
 
+    /// Sets the title of this window, also for assistive technologies.
+    ///
+    /// They keep the old title if it is only set on the [handle](Self::handle).
+    pub fn set_title(&mut self, title: &str) {
+        self.handle.set_title(title);
+        self.render_root.set_title(title);
+    }
+
     /// Access the underlying [Winit window](WindowHandle) of this window.
     pub fn handle(&self) -> &winit::window::Window {
         &self.handle

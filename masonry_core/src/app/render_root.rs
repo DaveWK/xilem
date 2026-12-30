@@ -84,6 +84,9 @@ pub(crate) struct RenderRootState {
     /// This is the id of that node.
     pub(crate) window_node_id: NodeId,
 
+    /// The title of the window, which is the name of that node.
+    pub(crate) title: String,
+
     /// Whether the window size should be determined by the content or the user.
     pub(crate) size_policy: WindowSizePolicy,
 
@@ -389,6 +392,7 @@ impl RenderRoot {
             global_state: RenderRootState {
                 signal_sink: Box::new(signal_sink),
                 window_node_id: AccessCtx::next_node_id(),
+                title: String::new(),
                 size_policy,
                 size,
                 last_mouse_pos: None,
@@ -1125,6 +1129,23 @@ impl RenderRoot {
         self.global_state
             .timer_origin
             .checked_add(Duration::from_nanos(deadline))
+    }
+
+    /// Sets the title that assistive technologies are given as the name of the window.
+    ///
+    /// This doesn't change the title of the window itself, which belongs to the host.
+    /// Hosts should call this when they create a window and whenever they change its title.
+    pub fn set_title(&mut self, title: &str) {
+        if self.global_state.title == title {
+            return;
+        }
+        title.clone_into(&mut self.global_state.title);
+        // Every update contains the node of the window, so no widget has to request one.
+        self.root_state_mut().needs_accessibility = true;
+        if self.global_state.access_tree_active {
+            self.global_state
+                .emit_signal(RenderRootSignal::RequestRedraw);
+        }
     }
 
     /// Returns true if the accessibility tree needs to be rebuilt.

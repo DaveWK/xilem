@@ -1010,6 +1010,7 @@ impl MasonryAppInner {
         let visible = new_window.attributes.visible;
         // We always create the window as invisible so that we can
         // render the first frame before showing it to avoid flashing.
+        let title = new_window.attributes.title.clone();
         let handle = event_loop
             .create_window(new_window.attributes.with_visible(false))
             .unwrap();
@@ -1046,6 +1047,8 @@ impl MasonryAppInner {
             size,
             scale_factor,
         );
+
+        window.render_root.set_title(&title);
 
         // Register all provided fonts
         for font in &self.init_params.fonts {
@@ -1167,7 +1170,7 @@ impl MasonryAppInner {
                     let _ = handle.request_inner_size(size);
                 }
                 RenderRootSignal::SetTitle(title) => {
-                    handle.set_title(&title);
+                    window.set_title(&title);
                 }
                 RenderRootSignal::DragWindow => window.command(WindowCommand::DragWindow),
                 RenderRootSignal::DragResizeWindow(direction) => {
