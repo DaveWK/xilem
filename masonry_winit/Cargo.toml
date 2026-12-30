@@ -49,6 +49,14 @@ softbuffer = { version = "0.4.8", optional = true, default-features = false, fea
     "wayland-dlopen",
 ] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Used to find out which compressed surfaces the driver and compositor share.
+# Keep ash at the version that wgpu uses.
+ash = { version = "0.38.0", default-features = false }
+memmap2 = "0.9.12"
+wayland-client = { version = "0.31.15", features = ["system"] }
+wayland-protocols = { version = "0.32.13", features = ["client"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 # We need Metal to interact with CoreAnimation during window resizing.
 wgpu = { workspace = true, features = ["metal"] }

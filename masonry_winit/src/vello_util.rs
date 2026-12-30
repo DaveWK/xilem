@@ -16,10 +16,12 @@ use wgpu::{
 };
 use winit::event_loop::OwnedDisplayHandle;
 
-use crate::MasonryAppParams;
 use crate::app_driver::WgpuLimits;
 use crate::device_loss::DeviceLoss;
 use crate::render_error::{Failure, RenderStage as Stage};
+#[cfg(target_os = "linux")]
+use crate::split_surface::KeptMode;
+use crate::{MasonryAppParams, SplitSurface};
 
 /// Simple wrapper with convenience methods for Instance.
 #[derive(Debug)]
@@ -36,6 +38,8 @@ struct DeviceOptions {
     memory_hints: MemoryHints,
     renderer_premultiplied: bool,
     direct_surface: bool,
+    #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "Linux only"))]
+    split_surface: SplitSurface,
 }
 
 #[derive(Debug, Clone)]
@@ -62,6 +66,12 @@ pub(crate) struct RenderSurface {
     pub(crate) intermediate: Option<BlitTarget>,
     pub(crate) reconfigure: bool,
     pub(crate) retrying_timeout: bool,
+    /// Whether the surface offers the `Mailbox` present mode.
+    #[cfg(target_os = "linux")]
+    pub(crate) mailbox: bool,
+    /// The present mode to return to after splitting the window.
+    #[cfg(target_os = "linux")]
+    pub(crate) kept_mode: KeptMode,
     #[cfg(target_os = "macos")]
     pub(crate) resizing: bool,
 }
@@ -101,6 +111,7 @@ impl From<&MasonryAppParams> for DeviceOptions {
             renderer_premultiplied: params.renderer_alpha_type
                 == ImageAlphaType::AlphaPremultiplied,
             direct_surface: params.direct_surface_rendering,
+            split_surface: params.split_surface,
         }
     }
 }
@@ -176,6 +187,12 @@ impl RenderContext {
         self.loss.is_some() && !self.options.direct_surface
     }
 
+    /// How windows may use two surfaces.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn split_surface(&self) -> SplitSurface {
+        self.options.split_surface
+    }
+
     // Keep error scopes local to renderer operations. WGPU reports device
     // loss separately, sometimes synchronously during the operation itself.
     pub(crate) fn checked<T>(
@@ -187,6 +204,17 @@ impl RenderContext {
         if self.loss.is_none() {
             return Ok(call());
         }
+        self.caught(device, stage, call)
+    }
+
+    /// Like [`Self::checked`], but report errors even if the application
+    /// didn't ask for recovery. WGPU panics on them otherwise.
+    pub(crate) fn caught<T>(
+        &self,
+        device: &Device,
+        stage: Stage,
+        call: impl FnOnce() -> T,
+    ) -> Result<T, Failure> {
         let check_loss = || self.loss.as_ref().map_or(Ok(()), DeviceLoss::check);
         check_loss()?;
         let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
@@ -312,6 +340,10 @@ impl RenderContext {
             intermediate,
             reconfigure: false,
             retrying_timeout: false,
+            #[cfg(target_os = "linux")]
+            mailbox: capabilities.present_modes.contains(&PresentMode::Mailbox),
+            #[cfg(target_os = "linux")]
+            kept_mode: KeptMode::default(),
             #[cfg(target_os = "macos")]
             resizing: false,
         })

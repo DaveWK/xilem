@@ -127,6 +127,8 @@ mod device_loss;
 mod masonry_app;
 mod native_input;
 mod render_error;
+#[cfg(target_os = "linux")]
+mod split_surface;
 mod vello_util;
 mod window;
 mod winit_types;

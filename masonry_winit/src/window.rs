@@ -111,6 +111,9 @@ pub struct Window {
     // Winit consumes this attribute and has no corresponding getter. Keep
     // the request across resizes, suspend/resume and surface recreation.
     pub(crate) transparent: bool,
+    /// Drawing this window into two surfaces has failed, so don't try again.
+    #[cfg(target_os = "linux")]
+    pub(crate) split_failed: std::cell::Cell<bool>,
     first_frame: Option<Vec<WindowCommand>>,
 }
 
@@ -191,6 +194,8 @@ impl Window {
             ),
             base_color,
             transparent,
+            #[cfg(target_os = "linux")]
+            split_failed: std::cell::Cell::new(false),
             first_frame: visible.then(Vec::new),
         }
     }

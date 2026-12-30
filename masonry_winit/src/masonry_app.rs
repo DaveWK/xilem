@@ -28,6 +28,8 @@ use winit::window::{Window as WindowHandle, WindowId as HandleId};
 use crate::clipboard::SystemClipboard;
 use crate::native_input::{ImeRequest, is_input};
 use crate::render_error::{Failure, Frame, RenderStage as Stage};
+#[cfg(target_os = "linux")]
+use crate::split_surface::Splits;
 use crate::vello_util::{BlitTarget, DeviceHandle, RenderContext, RenderSurface};
 use crate::window::{NewWindow, Window, WindowCommand, WindowId};
 use crate::winit_types::{Recovery, RecoveryEvent, WakeUpEvent};
@@ -79,6 +81,9 @@ pub struct MasonryAppParams {
 
     /// Whether the texture renderer may draw directly into surface images.
     pub direct_surface_rendering: bool,
+
+    /// When windows may draw into two surfaces.
+    pub split_surface: SplitSurface,
 
     clipboard_factory: Option<ClipboardFactory>,
     on_cpu_fallback: Option<FallbackCallback>,
@@ -135,6 +140,34 @@ impl RendererPolicy {
     }
 }
 
+/// Chooses when a window may draw into two surfaces instead of one.
+///
+/// Some GPUs stop compressing surfaces above a certain size. Two smaller
+/// surfaces stay compressed, which makes large windows cheaper to draw. The
+/// window still looks and behaves like a single one.
+///
+/// While a window has two surfaces, they always use [`wgpu::PresentMode::Mailbox`].
+/// A mode from [`MasonryApp::set_present_mode`] applies once it returns to one.
+///
+/// This only has an effect on Linux with Wayland, and only together with
+/// [`MasonryAppParams::with_direct_surface_rendering`]. Everywhere else, windows
+/// always use one surface.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SplitSurface {
+    /// Always use one surface.
+    #[default]
+    Off,
+    /// Use two surfaces if that lets the GPU compress a window that is too
+    /// large to be compressed as a whole.
+    Auto,
+    /// Use two surfaces at any window size, even if the GPU gains nothing.
+    ///
+    /// This is meant for tests. Fullscreen windows and windows that cannot be
+    /// split, for example because they are blurred, still use one surface.
+    Force,
+}
+
 enum Backend<G = GpuBackend> {
     Pending,
     Gpu(Box<G>),
@@ -146,9 +179,7 @@ impl Backend {
     fn remove_surface(&mut self, id: HandleId) {
         match self {
             Self::Pending => {}
-            Self::Gpu(gpu) => {
-                gpu.surfaces.remove(&id);
-            }
+            Self::Gpu(gpu) => gpu.remove_surface(id),
             #[cfg(all(feature = "cpu", not(target_arch = "wasm32")))]
             Self::Cpu(cpu) => cpu.remove_surface(id),
         }
@@ -159,6 +190,9 @@ pub(crate) struct GpuBackend {
     render_cx: RenderContext,
     device: DeviceHandle,
     renderer: DynRenderer,
+    // Fields drop in order. A second surface has to go before the first one.
+    #[cfg(target_os = "linux")]
+    splits: Splits,
     surfaces: HashMap<HandleId, RenderSurface>,
     #[cfg(target_os = "macos")]
     resized_window: Option<HandleId>,
@@ -427,6 +461,18 @@ impl MasonryAppParams {
         self
     }
 
+    /// Allow large windows to draw into two surfaces.
+    ///
+    /// The default is [`SplitSurface::Off`]. Other modes only have an effect
+    /// on Linux with Wayland. They also need a renderer that can draw one
+    /// scene into several textures, and direct rendering enabled with
+    /// [`Self::with_direct_surface_rendering`]. Software rendering is
+    /// unaffected.
+    pub fn with_split_surface(mut self, mode: SplitSurface) -> Self {
+        self.split_surface = mode;
+        self
+    }
+
     /// Install a clipboard for all windows.
     ///
     /// The factory receives the event loop's owned display once the first
@@ -466,6 +512,7 @@ impl Debug for MasonryAppParams {
             .field("renderer_policy", &self.renderer_policy)
             .field("renderer_alpha_type", &self.renderer_alpha_type)
             .field("direct_surface_rendering", &self.direct_surface_rendering)
+            .field("split_surface", &self.split_surface)
             .finish_non_exhaustive()
     }
 }
@@ -480,6 +527,7 @@ impl Default for MasonryAppParams {
             renderer_policy: RendererPolicy::default(),
             renderer_alpha_type: ImageAlphaType::Alpha,
             direct_surface_rendering: false,
+            split_surface: SplitSurface::default(),
             clipboard_factory: None,
             on_cpu_fallback: None,
         }
@@ -560,7 +608,7 @@ impl ApplicationHandler<MasonryUserEvent> for MasonryApp {
         // They will be recreated when resumed.
         match &mut self.inner.backend {
             Backend::Pending => {}
-            Backend::Gpu(gpu) => gpu.surfaces.clear(),
+            Backend::Gpu(gpu) => gpu.clear_surfaces(),
             #[cfg(all(feature = "cpu", not(target_arch = "wasm32")))]
             Backend::Cpu(cpu) => cpu.suspend(),
         }
@@ -635,6 +683,15 @@ impl ApplicationHandler<MasonryUserEvent> for MasonryApp {
                     && window.id == id
                 {
                     window.dispatch_input(event, scale, handled, &self.inner.clipboard);
+                }
+                // A split window may have waited for this input to end. Nothing
+                // else has to draw it, so it needs a redraw to stop.
+                #[cfg(target_os = "linux")]
+                if let Backend::Gpu(gpu) = &self.inner.backend
+                    && gpu.splits.input_released(handle_id)
+                    && let Some(window) = self.inner.windows.get(&handle_id)
+                {
+                    window.handle.request_redraw();
                 }
             }
             WinitWindowEvent::ScaleFactorChanged { scale_factor, .. } => {
@@ -789,6 +846,10 @@ impl MasonryApp {
     /// This affects what users commonly know as "VSync". Ignored in CPU mode
     /// and while the window has no surface.
     ///
+    /// A window that is split into two surfaces always uses
+    /// [`wgpu::PresentMode::Mailbox`]. A mode that is set meanwhile takes effect
+    /// when the window returns to one surface. See [`SplitSurface`].
+    ///
     /// # Panics
     ///
     /// If the window doesn't exist.
@@ -800,6 +861,11 @@ impl MasonryApp {
         let Some(surface) = gpu.surfaces.get_mut(&handle_id) else {
             return;
         };
+        // A split window uses its own mode, and returns to this one later.
+        #[cfg(target_os = "linux")]
+        if surface.kept_mode.replace(present_mode) {
+            return;
+        }
         if let Err(failure) = gpu
             .render_cx
             .set_present_mode(&gpu.device, surface, present_mode)
@@ -1402,10 +1468,24 @@ impl GpuBackend {
             render_cx,
             device,
             renderer,
+            #[cfg(target_os = "linux")]
+            splits: Splits::default(),
             surfaces,
             #[cfg(target_os = "macos")]
             resized_window: None,
         })
+    }
+
+    fn remove_surface(&mut self, id: HandleId) {
+        #[cfg(target_os = "linux")]
+        self.splits.remove(id);
+        self.surfaces.remove(&id);
+    }
+
+    fn clear_surfaces(&mut self) {
+        #[cfg(target_os = "linux")]
+        self.splits.clear();
+        self.surfaces.clear();
     }
 
     #[cfg(target_os = "macos")]
@@ -1437,6 +1517,31 @@ impl GpuBackend {
 
     // --- MARK: RENDER
     fn render(
+        &mut self,
+        window: &Window,
+        source: &mut Option<&mut dyn imaging::RenderSource>,
+    ) -> Result<Frame, Failure> {
+        #[cfg(target_os = "linux")]
+        if self.render_cx.split_surface() != SplitSurface::Off {
+            if let Some(frame) = self.splits.render(
+                &self.render_cx,
+                &self.device,
+                &mut self.renderer,
+                &mut self.surfaces,
+                window,
+                source,
+            )? {
+                return Ok(frame);
+            }
+            let result = self.render_whole(window, source);
+            self.splits.drawn_whole(window, &result);
+            return result;
+        }
+        self.render_whole(window, source)
+    }
+
+    /// Draw the window into its ordinary surface.
+    fn render_whole(
         &mut self,
         window: &Window,
         source: &mut Option<&mut dyn imaging::RenderSource>,

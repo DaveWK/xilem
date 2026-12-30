@@ -2823,6 +2823,7 @@ name = "masonry_winit"
 version = "0.5.0"
 dependencies = [
  "accesskit_winit",
+ "ash",
  "copypasta",
  "imaging",
  "imaging_vello",
@@ -2830,11 +2831,14 @@ dependencies = [
  "imaging_wgpu",
  "masonry",
  "masonry_core",
+ "memmap2",
  "pollster",
  "softbuffer",
  "tracing",
  "tracing-tracy",
  "ui-events-winit",
+ "wayland-client",
+ "wayland-protocols",
  "wgpu",
  "winit",
 ]
