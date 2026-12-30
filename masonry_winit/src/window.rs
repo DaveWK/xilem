@@ -17,12 +17,15 @@ use ui_events_winit::WindowEventReducer;
 use winit::dpi::PhysicalSize;
 use winit::window::{Window as WindowHandle, WindowAttributes};
 
+use crate::native_input::ImeState;
+
 /// Per-Window state
 pub struct Window {
     pub(crate) id: WindowId,
     pub(crate) handle: Arc<WindowHandle>,
     pub(crate) accesskit_adapter: Adapter,
     pub(crate) event_reducer: WindowEventReducer,
+    pub(crate) ime: ImeState,
     pub(crate) render_root: RenderRoot,
     pub(crate) base_color: Color,
 }
@@ -82,6 +85,7 @@ impl Window {
     ) -> Self {
         Self {
             id: window_id,
+            ime: ImeState::new(handle.has_focus()),
             handle,
             accesskit_adapter,
             event_reducer: WindowEventReducer::default(),

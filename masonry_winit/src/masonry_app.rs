@@ -10,12 +10,10 @@ use accesskit_winit::Adapter;
 use imaging::peniko::Blob;
 use imaging_wgpu::{TextureRenderer, TextureViewTarget};
 use masonry_core::app::{RenderRoot, RenderRootSignal};
-use masonry_core::core::keyboard::{Key, KeyState};
-use masonry_core::core::{DefaultProperties, TextEvent, WindowEvent};
+use masonry_core::core::{DefaultProperties, WindowEvent};
 use masonry_core::kurbo::{Affine, Rect};
 use masonry_core::util::Instant;
 use tracing::{info, info_span, trace};
-use ui_events_winit::WindowEventTranslation;
 use wgpu::{CommandBuffer, Features};
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
@@ -27,13 +25,13 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, OwnedDisplayHandle};
 use winit::window::{Window as WindowHandle, WindowId as HandleId};
 
 use crate::clipboard::SystemClipboard;
+use crate::native_input::{ImeRequest, is_input};
 use crate::vello_util::{DeviceHandle, RenderContext, RenderSurface};
 use crate::window::{NewWindow, Window, WindowId};
 use crate::winit_types::WakeUpEvent;
 use crate::{
     AppDriver, Clipboard, ClipboardError, ClipboardKind, ClipboardProvider, DriverCtx, EventLoop,
     EventLoopProxy, MasonryUserEvent, WgpuContext, WgpuLimits, masonry_resize_direction_to_winit,
-    winit_ime_to_masonry,
 };
 
 type DynRenderer = Box<dyn TextureRenderer<TextureTarget = TextureViewTarget>>;
@@ -396,11 +394,14 @@ impl ApplicationHandler<MasonryUserEvent> for MasonryApp {
         };
 
         let Some(window) = self.inner.windows.get_mut(&handle_id) else {
-            // Queued redraws and Destroyed can arrive after close_window.
-            if matches!(
-                event,
-                WinitWindowEvent::Destroyed | WinitWindowEvent::RedrawRequested
-            ) {
+            // Queued input, redraws and Destroyed can arrive after close_window.
+            // Never send stale input to the app or log its contents.
+            if is_input(&event)
+                || matches!(
+                    event,
+                    WinitWindowEvent::Destroyed | WinitWindowEvent::RedrawRequested
+                )
+            {
                 return;
             }
             tracing::warn!(
@@ -426,49 +427,6 @@ impl ApplicationHandler<MasonryUserEvent> for MasonryApp {
             .accesskit_adapter
             .process_event(&window.handle, &event);
 
-        if !matches!(
-            event,
-            WinitWindowEvent::KeyboardInput {
-                is_synthetic: true,
-                ..
-            }
-        ) && let Some(wet) = window
-            .event_reducer
-            .reduce(window.handle.scale_factor(), &event)
-        {
-            match wet {
-                WindowEventTranslation::Keyboard(k) => {
-                    // TODO - Detect in Masonry code instead
-                    let action_mod = if cfg!(target_os = "macos") {
-                        k.modifiers.meta()
-                    } else {
-                        k.modifiers.ctrl()
-                    };
-                    if let Key::Character(c) = &k.key
-                        && c.as_str().eq_ignore_ascii_case("v")
-                        && action_mod
-                        && k.state == KeyState::Down
-                    {
-                        match self.inner.clipboard.read(ClipboardKind::Regular) {
-                            Ok(text) => {
-                                window
-                                    .render_root
-                                    .handle_text_event(TextEvent::ClipboardPaste(text));
-                            }
-                            Err(error) => {
-                                tracing::warn!(?error, "Unable to read clipboard contents");
-                            }
-                        }
-                    } else {
-                        window.render_root.handle_text_event(TextEvent::Keyboard(k));
-                    }
-                }
-                WindowEventTranslation::Pointer(p) => {
-                    window.render_root.handle_pointer_event(p);
-                }
-            }
-        }
-
         // On macOS, interactive resizing needs special presentation behavior on Metal to avoid
         // visible jitter.
         #[cfg(target_os = "macos")]
@@ -491,7 +449,25 @@ impl ApplicationHandler<MasonryUserEvent> for MasonryApp {
         }
 
         match event {
+            event if is_input(&event) => {
+                let id = window.id;
+                let scale = window.handle.scale_factor();
+                let handled = self.app_driver.on_native_input(
+                    id,
+                    &mut DriverCtx::new(&mut self.inner, event_loop),
+                    &event,
+                    scale,
+                );
+                // A rebuild may have closed or replaced this window. Always
+                // flush pending signals and honor exit requests below.
+                if let Some(window) = self.inner.windows.get_mut(&handle_id)
+                    && window.id == id
+                {
+                    window.dispatch_input(event, scale, handled, &self.inner.clipboard);
+                }
+            }
             WinitWindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                window.ime.rescale();
                 window
                     .render_root
                     .handle_window_event(WindowEvent::Rescale(scale_factor));
@@ -519,15 +495,6 @@ impl ApplicationHandler<MasonryUserEvent> for MasonryApp {
                 window
                     .render_root
                     .handle_window_event(WindowEvent::Resize(size));
-            }
-            WinitWindowEvent::Ime(ime) => {
-                let ime = winit_ime_to_masonry(ime);
-                window.render_root.handle_text_event(TextEvent::Ime(ime));
-            }
-            WinitWindowEvent::Focused(new_focus) => {
-                window
-                    .render_root
-                    .handle_text_event(TextEvent::WindowFocusChange(new_focus));
             }
             _ => (),
         }
@@ -836,13 +803,19 @@ impl MasonryAppInner {
                     );
                 }
                 RenderRootSignal::StartIme => {
-                    handle.set_ime_allowed(true);
+                    window.ime.widget.enabled = true;
                 }
                 RenderRootSignal::EndIme => {
-                    handle.set_ime_allowed(false);
+                    // Reset composition even when another widget immediately
+                    // starts IME in this same batch of signals.
+                    window.ime.widget = ImeRequest::default();
+                    window.ime.sync(app_driver, window.id, handle);
                 }
                 RenderRootSignal::ImeMoved(position, size) => {
-                    handle.set_ime_cursor_area(position, size);
+                    window.ime.widget.area = Some(Rect::from_origin_size(
+                        (position.x, position.y),
+                        (size.width, size.height),
+                    ));
                 }
                 RenderRootSignal::ClipboardStore(text) => {
                     if let Err(error) = self.clipboard.write(ClipboardKind::Regular, text) {
@@ -932,6 +905,11 @@ impl MasonryAppInner {
             self.redraw_window(handle_id);
             let window = self.windows.get_mut(&handle_id).unwrap();
             window.handle.set_visible(true);
+        }
+
+        // App logic and layout can move a caret without a native input event.
+        for window in self.windows.values_mut() {
+            window.ime.sync(app_driver, window.id, &window.handle);
         }
 
         // If we're processing a lot of actions, we may have a lot of pending redraws.

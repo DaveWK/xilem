@@ -4,7 +4,9 @@
 use std::fmt::Debug;
 
 use masonry_core::app::RenderRoot;
-use masonry_core::core::{ErasedAction, TextEvent, WidgetId};
+use masonry_core::core::{ErasedAction, Handled, TextEvent, WidgetId};
+use masonry_core::kurbo::Rect;
+use winit::event::WindowEvent;
 use winit::event_loop::ActiveEventLoop;
 
 use crate::window::{NewWindow, Window, WindowId};
@@ -76,6 +78,30 @@ pub trait AppDriver {
     /// This is called when the winit event loop gets a
     /// [`MasonryUserEvent::WakeUp`](crate::MasonryUserEvent::WakeUp) event.
     fn on_wake_up(&mut self, ctx: &mut DriverCtx<'_>) {}
+
+    /// Inspect keyboard (including synthetic keys), IME, focus, modifier and
+    /// pointer events before widget dispatch and clipboard shortcuts.
+    ///
+    /// The event is borrowed directly from Winit. Positions are physical and
+    /// `scale_factor` is the receiving window's current scale. Returning
+    /// [`Handled::Yes`] suppresses widget dispatch for this event. The driver
+    /// may close the receiving window. Lifecycle events bypass this hook.
+    fn on_native_input(
+        &mut self,
+        window_id: WindowId,
+        ctx: &mut DriverCtx<'_>,
+        event: &WindowEvent,
+        scale_factor: f64,
+    ) -> Handled {
+        Handled::No
+    }
+
+    /// Request native IME for an application-managed caret in logical window
+    /// coordinates. Return `None` to leave IME management to the widget tree.
+    /// Masonry refreshes the area after processing events and rendering.
+    fn ime_cursor_area(&self, window_id: WindowId) -> Option<Rect> {
+        None
+    }
 
     /// A hook which will be executed for text events that aren't handled by a widget.
     fn on_root_text_event(

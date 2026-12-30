@@ -83,6 +83,7 @@ mod app_driver;
 mod clipboard;
 mod convert_winit_event;
 mod masonry_app;
+mod native_input;
 mod vello_util;
 mod window;
 mod winit_types;
