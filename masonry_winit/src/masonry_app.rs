@@ -1615,6 +1615,10 @@ impl GpuBackend {
                 paint(&target.view)?;
                 rendered = Some(target.view.clone());
             }
+            #[cfg(all(target_os = "linux", feature = "split_surface_faults"))]
+            if self.splits.stop_fails(id) {
+                return Ok(Acquisition::Skip);
+            }
             use wgpu::CurrentSurfaceTexture as Current;
             let texture = cx.checked(&device.device, Stage::Acquire, || {
                 let current = surface.surface.get_current_texture();

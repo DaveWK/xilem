@@ -25,6 +25,9 @@ cpu = ["dep:imaging_vello_cpu", "dep:softbuffer"]
 # Enables tracing using tracy if the default Masonry tracing is used.
 # https://github.com/wolfpld/tracy can be connected to when this feature is enabled.
 tracy = ["dep:tracing-tracy", "masonry_core/tracy"]
+# For tests only. Set MASONRY_SPLIT_FAULT to create, configure, acquire, paint,
+# present, device or stop to make that step fail once for a split window.
+split_surface_faults = []
 
 [dependencies]
 masonry_core.workspace = true

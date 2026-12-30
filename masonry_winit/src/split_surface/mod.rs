@@ -5,6 +5,8 @@
 //! the GPU to keep it compressed.
 
 mod caps;
+#[cfg(feature = "split_surface_faults")]
+mod faults;
 mod layout;
 mod pair;
 

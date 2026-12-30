@@ -18,6 +18,8 @@ use winit::raw_window_handle::{
 use winit::window::{Window as WindowHandle, WindowId as HandleId};
 
 use super::caps::compressed_extents;
+#[cfg(feature = "split_surface_faults")]
+use super::faults::{self, Step};
 use super::layout::{Conditions, Tiles, choose, fit};
 use crate::SplitSurface;
 use crate::masonry_app::{AcquiredImage, DynRenderer, GpuBackend, Repair, drawable};
@@ -244,6 +246,9 @@ struct Pair {
     retry: Retry,
     /// Whether the start was logged. A child that was never created has none.
     started: bool,
+    /// Whether a frame was presented to both surfaces.
+    #[cfg(feature = "split_surface_faults")]
+    shown: bool,
 }
 
 impl Pair {
@@ -317,6 +322,15 @@ impl Splits {
         if pair.retry.redraw(matches!(result, Ok(Frame::Presented))) {
             window.handle.request_redraw();
         }
+    }
+
+    /// Whether to act as if the window had no image for the frame that removes
+    /// the child.
+    #[cfg(feature = "split_surface_faults")]
+    pub(crate) fn stop_fails(&self, id: HandleId) -> bool {
+        self.pairs.get(&id).is_some_and(|pair| {
+            pair.phase == Phase::Retiring && faults::take(Step::Stop, pair.shown)
+        })
     }
 
     /// The phase of the window, after dropping a child that is off the screen.
@@ -559,6 +573,8 @@ impl Splits {
                     mismatch: Mismatch::default(),
                     retry: Retry::default(),
                     started: false,
+                    #[cfg(feature = "split_surface_faults")]
+                    shown: false,
                 })
             }
         };
@@ -569,6 +585,8 @@ impl Splits {
             pair.child = None;
         }
         if pair.child.is_none() {
+            #[cfg(feature = "split_surface_faults")]
+            faults::fail(Step::Create, Stage::Surface, pair.shown)?;
             pair.child = create_child(cx, device, &pair.tile, tiles.sizes[1], window.transparent)?;
             // A replacement for a lost child is not another start.
             if pair.child.is_some() && !pair.started {
@@ -600,6 +618,8 @@ impl Splits {
         let Some(pair) = self.prepare(cx, device, window, phase, tiles, recreate)? else {
             return Ok(Drawn::NoMailbox);
         };
+        #[cfg(feature = "split_surface_faults")]
+        let shown = &mut pair.shown;
         let child = pair.child.as_mut().expect("prepared above");
 
         let repaired = [parent.reconfigure, child.reconfigure];
@@ -607,12 +627,16 @@ impl Splits {
             parent.reconfigure = true;
         }
         configure(cx, device, parent, tiles.sizes[0])?;
+        #[cfg(feature = "split_surface_faults")]
+        faults::fail(Step::Configure, Stage::Configure, *shown)?;
         configure(cx, device, child, tiles.sizes[1])?;
 
         // These have to outlive the images.
         let mut cleanup = [AcquiredImage::default(), AcquiredImage::default()];
         let [parent_cleanup, child_cleanup] = &mut cleanup;
         let (parent_got, parent_image) = acquire(cx, device, parent, parent_cleanup, window)?;
+        #[cfg(feature = "split_surface_faults")]
+        faults::fail(Step::Acquire, Stage::Acquire, *shown)?;
         let (child_got, child_image) = acquire(cx, device, child, child_cleanup, window)?;
         match next_step(parent_got, child_got, repairs.is_some()) {
             PairStep::Paint => {}
@@ -653,10 +677,16 @@ impl Splits {
         let source = source
             .take()
             .ok_or_else(|| Stage::Paint.failed("frame source already consumed"))?;
+        #[cfg(feature = "split_surface_faults")]
+        faults::fail(Step::Paint, Stage::Paint, *shown)?;
         {
             let _render_span = tracing::info_span!("Rendering Masonry window").entered();
             cx.caught(&device.device, Stage::Submit, || {
-                renderer.render_source_into_tiles(source, size.width, size.height, &targets)
+                let painted =
+                    renderer.render_source_into_tiles(source, size.width, size.height, &targets);
+                #[cfg(feature = "split_surface_faults")]
+                faults::lose_device(cx, device, *shown);
+                painted
             })?
             .map_err(|e| Stage::Paint.failed(e))?;
         }
@@ -672,6 +702,8 @@ impl Splits {
             .map_err(|e| Stage::Present.failed(e))?;
         // The child needs its frame callback before its present.
         window.handle.pre_present_notify();
+        #[cfg(feature = "split_surface_faults")]
+        faults::fail(Step::Present, Stage::Present, *shown)?;
         cx.caught(&device.device, Stage::Present, || {
             device.queue.present(child_image);
         })?;
@@ -679,6 +711,10 @@ impl Splits {
         let presented = GpuBackend::present_surface(cx, device, parent_image, &window.handle);
         if presented.is_ok() && needs_repair_frame(suboptimal, repaired) {
             window.handle.request_redraw();
+        }
+        #[cfg(feature = "split_surface_faults")]
+        {
+            *shown |= presented.is_ok();
         }
         Ok(Drawn::Frame(presented.map(|()| Frame::Presented)))
     }

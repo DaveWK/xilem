@@ -46,6 +46,12 @@ impl DeviceLoss {
         Weak::ptr_eq(&event.0, &Arc::downgrade(&self.0))
     }
 
+    /// Record a loss that WGPU does not report, to test the recovery.
+    #[cfg(all(target_os = "linux", feature = "split_surface_faults"))]
+    pub(crate) fn inject(&self, message: &str) {
+        let _ = self.0.set(message.to_owned());
+    }
+
     pub(crate) fn check(&self) -> Result<(), Failure> {
         match self.0.get() {
             Some(message) => Err(RenderStage::DeviceLost.failed(message.clone())),
