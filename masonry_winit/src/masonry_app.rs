@@ -269,8 +269,8 @@ impl ApplicationHandler<MasonryUserEvent> for MasonryApp {
     // --- MARK: NEW EVENTS
     /// Delegate method for [`ApplicationHandler::new_events()`].
     fn new_events(&mut self, event_loop: &ActiveEventLoop, _: StartCause) {
-        self.inner
-            .drain_due_timers(event_loop, &mut *self.app_driver);
+        self.inner.handle_timers();
+        self.finish_event(event_loop);
     }
 
     // --- MARK: RESUMED
@@ -306,8 +306,7 @@ impl ApplicationHandler<MasonryUserEvent> for MasonryApp {
             );
         }
 
-        self.inner
-            .process_signals(event_loop, &mut *self.app_driver);
+        self.finish_event(event_loop);
     }
 
     // --- MARK: SUSPENDED
@@ -472,11 +471,7 @@ impl ApplicationHandler<MasonryUserEvent> for MasonryApp {
             _ => (),
         }
 
-        self.inner
-            .process_signals(event_loop, &mut *self.app_driver);
-        if self.inner.exit {
-            event_loop.exit();
-        }
+        self.finish_event(event_loop);
     }
 
     // --- MARK: DEVICE_EVENT
@@ -517,8 +512,7 @@ impl ApplicationHandler<MasonryUserEvent> for MasonryApp {
             }
         }
 
-        self.inner
-            .process_signals(event_loop, &mut *self.app_driver);
+        self.finish_event(event_loop);
     }
 
     // --- MARK: OTHER WINIT HANDLERS
@@ -540,6 +534,15 @@ impl ApplicationHandler<MasonryUserEvent> for MasonryApp {
 }
 
 impl MasonryApp {
+    /// Handles the signals sent during an event, and exits if the driver asked for it.
+    fn finish_event(&mut self, event_loop: &ActiveEventLoop) {
+        self.inner
+            .process_signals(event_loop, &mut *self.app_driver);
+        if self.inner.exit {
+            event_loop.exit();
+        }
+    }
+
     /// Returns true if app is currently suspended.
     ///
     /// See [`ApplicationHandler::suspended()`] for details.
@@ -1089,12 +1092,10 @@ impl MasonryAppInner {
     }
 
     // --- MARK: TIMERS
-    fn drain_due_timers(&mut self, event_loop: &ActiveEventLoop, app_driver: &mut dyn AppDriver) {
+    fn handle_timers(&mut self) {
         for window in self.windows.values_mut() {
             window.render_root.handle_timers();
         }
-
-        self.process_signals(event_loop, app_driver);
     }
 
     // --- MARK: GETTERS
