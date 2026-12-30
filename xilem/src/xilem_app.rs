@@ -316,15 +316,20 @@ where
     }
 
     fn on_wake_up(&mut self, masonry_ctx: &mut DriverCtx<'_>) {
-        while let Ok(async_action) = self.rcv_async_action.try_recv() {
-            let AsyncAction(window_id, id_path, message) = async_action;
+        // Every message has its own wake up. Leave those sent from now on for
+        // later, or a busy sender could keep the event loop from drawing.
+        for _ in 0..self.rcv_async_action.len() {
+            let Ok(AsyncAction(window_id, id_path, message)) = self.rcv_async_action.try_recv()
+            else {
+                break;
+            };
 
             if self.windows.get_mut(&window_id).is_none() {
                 tracing::warn!(
                     window_id = window_id.trace(),
                     "called on_async_action for unknown window"
                 );
-                return;
+                continue;
             };
 
             // Dispatch this message using the path it contains.
