@@ -234,4 +234,23 @@ where
         self.callbacks.keep_running = Some(Box::new(callback));
         self
     }
+
+    /// Let the event loop's proxy reach the state, also while there is no window.
+    ///
+    /// Tasks started by a view send their messages to its window. An application
+    /// that stays in the background without one can have other threads send a
+    /// [`WakeUpEvent`](masonry_winit::WakeUpEvent) instead, and look here for the
+    /// work they left, such as a request to open a window. Return whether the
+    /// state changed and the logic has to run again.
+    ///
+    /// Messages of views wake the event loop too, and their wake-ups can't be told
+    /// from others, so the callback has to be quick when there is nothing to do.
+    /// It runs after the messages were handled.
+    ///
+    /// Use [`Self::with_keep_running`] to keep the application running without a
+    /// window. A background application may also start without any.
+    pub fn with_on_wake_up(mut self, callback: impl FnMut(&mut State) -> bool + 'static) -> Self {
+        self.callbacks.on_wake_up = Some(Box::new(callback));
+        self
+    }
 }

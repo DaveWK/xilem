@@ -28,6 +28,7 @@ type Step = Box<dyn FnOnce(&mut DriverCtx<'_>)>;
 #[derive(Default)]
 struct Driver {
     step: Rc<RefCell<Option<Step>>>,
+    first_windows: Rc<RefCell<Vec<WindowId>>>,
 }
 
 impl AppDriver for Driver {
@@ -37,12 +38,23 @@ impl AppDriver for Driver {
         let step = self.step.take().expect("unexpected wake up");
         step(ctx);
     }
+
+    fn on_first_windows_created(&mut self, ids: Vec<WindowId>, ctx: &mut DriverCtx<'_>) {
+        for &id in &ids {
+            assert_ne!(
+                ctx.window(id).handle().is_visible(),
+                Some(true),
+                "shown too early"
+            );
+        }
+        self.first_windows.borrow_mut().extend(ids);
+    }
 }
 
 struct Probe {
     app: MasonryApp,
-    window: WindowId,
     step: Rc<RefCell<Option<Step>>>,
+    first_windows: Rc<RefCell<Vec<WindowId>>>,
     completed: bool,
 }
 
@@ -59,9 +71,14 @@ impl Probe {
 
 impl ApplicationHandler<MasonryUserEvent> for Probe {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        // The application starts without a window, and opens its first one later.
         self.app.resumed(event_loop);
+        assert!(self.first_windows.borrow().is_empty(), "no window yet");
+        let window = new_window();
+        let id = window.id;
+        self.wake_up(event_loop, move |ctx| ctx.create_window(window));
+        assert_eq!(*self.first_windows.borrow(), [id], "first window");
 
-        let id = self.window;
         self.wake_up(event_loop, move |ctx| {
             ctx.render_root(id).edit_main_subwindow(|mut root| {
                 root.ctx.set_timer(TimerKey::new(0), Duration::ZERO);
@@ -105,6 +122,7 @@ impl ApplicationHandler<MasonryUserEvent> for Probe {
                 .edit_main_subwindow(|mut root| root.ctx.request_render());
             ctx.close_window(id);
         });
+        assert_eq!(self.first_windows.borrow().len(), 1, "later windows");
 
         self.wake_up(event_loop, |ctx| ctx.exit());
         assert!(event_loop.exiting(), "exit waited for a window event");
@@ -137,18 +155,18 @@ fn external_event_loop() {
         .unwrap();
     let driver = Driver::default();
     let step = driver.step.clone();
-    let window = new_window();
+    let first_windows = driver.first_windows.clone();
     let mut probe = Probe {
-        window: window.id,
         app: MasonryApp::new::<VelloRenderer, _>(
             MasonryAppParams::default(),
             event_loop.create_proxy(),
             event_loop.owned_display_handle(),
-            vec![window],
+            Vec::new(),
             masonry::theme::default_property_set(),
             driver,
         ),
         step,
+        first_windows,
         completed: false,
     };
     event_loop.run_app(&mut probe).unwrap();

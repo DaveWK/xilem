@@ -259,6 +259,17 @@ where
         self.pump();
     }
 
+    /// Wakes the application from outside, as an event loop proxy does.
+    ///
+    /// This runs the [`XilemAppParams::with_on_wake_up`] callback, also without
+    /// any window.
+    pub fn wake_up(&mut self) {
+        let runtime = self.driver.runtime.clone();
+        let _entered = runtime.enter();
+        self.driver.wake_up(&mut self.host);
+        self.pump();
+    }
+
     /// Advances the paused Tokio clock and delivers one animation frame and
     /// due Masonry timers to every window, then processes their messages.
     pub fn advance_time(&mut self, elapsed: Duration) {
@@ -423,7 +434,7 @@ mod tests {
     use crate::core::MessageProxy;
     use crate::core::views::fork;
     use crate::views::{label, task_raw};
-    use crate::{WindowId, window};
+    use crate::{WindowId, WindowView, window};
 
     #[derive(Default)]
     struct State {
@@ -467,5 +478,70 @@ mod tests {
         app.driver.state_changed(&mut app.host);
         app.driver.wake_up(&mut app.host);
         assert_eq!(app.state().received, [1, 2, 11, 12, 4]);
+    }
+
+    #[derive(Default)]
+    struct Background {
+        requests: Vec<&'static str>,
+        window: Option<(WindowId, &'static str)>,
+        wake_ups: usize,
+        quit: bool,
+    }
+
+    fn background(
+        state: Background,
+    ) -> AppHarness<
+        Background,
+        impl FnMut(&mut Background) -> std::vec::IntoIter<WindowView<Background>>,
+    > {
+        AppHarness::with_params(
+            state,
+            |state: &mut Background| {
+                let view = state.window.map(|(id, title)| {
+                    window(id, title, label(title))
+                        .with_options(|o| o.on_close(|state: &mut Background| state.window = None))
+                });
+                Vec::from_iter(view).into_iter()
+            },
+            |params| {
+                params
+                    .with_keep_running(|state| !state.quit)
+                    .with_on_wake_up(|state| {
+                        state.wake_ups += 1;
+                        let Some(title) = state.requests.pop() else {
+                            return false;
+                        };
+                        state.quit = title == "quit";
+                        state.window = (!state.quit).then(|| (WindowId::next(), title));
+                        true
+                    })
+            },
+        )
+    }
+
+    #[test]
+    fn an_application_opens_windows_after_starting_without_any() {
+        let mut app = background(Background::default());
+        assert_eq!(app.window_ids().count(), 0);
+        assert!(!app.exited());
+
+        // Nothing is rebuilt unless the callback changed the state.
+        app.wake_up();
+        assert_eq!((app.state().wake_ups, app.window_ids().count()), (1, 0));
+
+        for title in ["first", "second"] {
+            app.edit_state(|state| state.requests.push(title));
+            assert_eq!(app.window_ids().count(), 0);
+            app.wake_up();
+            let id = app.window_ids().next().expect("no window opened");
+            assert_eq!(app.window(id, |w| w.title().to_owned()), title);
+            app.request_close(id);
+            assert_eq!(app.window_ids().count(), 0);
+            assert!(!app.exited());
+        }
+
+        app.edit_state(|state| state.requests.push("quit"));
+        app.wake_up();
+        assert!(app.exited());
     }
 }

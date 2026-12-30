@@ -584,15 +584,6 @@ impl ApplicationHandler<MasonryUserEvent> for MasonryApp {
 
         self.inner.init_renderer(&mut *self.app_driver);
 
-        if !self.inner.started && !self.inner.windows.is_empty() {
-            self.inner.started = true;
-            let window_ids = self.inner.windows.values().map(|w| w.id).collect();
-            self.app_driver.on_first_windows_created(
-                window_ids,
-                &mut DriverCtx::new(&mut self.inner, event_loop),
-            );
-        }
-
         self.finish_event(event_loop);
         if std::mem::take(&mut self.inner.suspended_wake_up) && !self.inner.exit {
             self.user_event(event_loop, WakeUpEvent.into());
@@ -809,6 +800,16 @@ impl ApplicationHandler<MasonryUserEvent> for MasonryApp {
 impl MasonryApp {
     /// Handles the signals sent during an event, and exits if the driver asked for it.
     fn finish_event(&mut self, event_loop: &ActiveEventLoop) {
+        // An application can start without a window and open its first one at any time.
+        if !self.inner.started && !self.inner.is_suspended && !self.inner.windows.is_empty() {
+            self.inner.started = true;
+            self.inner.init_renderer(&mut *self.app_driver);
+            let window_ids = self.inner.windows.values().map(|w| w.id).collect();
+            self.app_driver.on_first_windows_created(
+                window_ids,
+                &mut DriverCtx::new(&mut self.inner, event_loop),
+            );
+        }
         self.inner
             .process_signals(event_loop, &mut *self.app_driver);
         if self.inner.exit {

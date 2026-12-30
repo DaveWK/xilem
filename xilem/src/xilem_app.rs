@@ -98,6 +98,8 @@ pub(crate) struct Callbacks<State> {
     pub(crate) on_clipboard_ready: Option<Box<ClipboardCallback<State>>>,
     pub(crate) on_wgpu_ready: Option<Box<dyn FnMut(&WgpuContext<'_>)>>,
     pub(crate) keep_running: Option<Box<dyn Fn(&State) -> bool>>,
+    // Returns whether the state changed.
+    pub(crate) on_wake_up: Option<Box<dyn FnMut(&mut State) -> bool>>,
 }
 
 impl<State> Default for Callbacks<State> {
@@ -107,6 +109,7 @@ impl<State> Default for Callbacks<State> {
             on_clipboard_ready: None,
             on_wgpu_ready: None,
             keep_running: None,
+            on_wake_up: None,
         }
     }
 }
@@ -410,6 +413,12 @@ where
             if !self.dispatch_async_action(ctx) || !self.keep_running() {
                 break;
             }
+        }
+        if self.keep_running()
+            && let Some(callback) = &mut self.callbacks.on_wake_up
+            && callback(&mut self.state)
+        {
+            self.state_changed(ctx);
         }
     }
 
