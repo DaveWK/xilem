@@ -170,15 +170,31 @@ impl ClipboardProvider for InMemoryClipboard {
     }
 }
 
-// Open each selection lazily. An injected factory must never cause a
-// connection to an unrelated system clipboard during startup.
-#[derive(Default)]
+type Selection = Box<dyn copypasta::ClipboardProvider>;
+
+/// The clipboard of the desktop that the event loop is connected to.
 pub(crate) struct SystemClipboard {
-    regular: Option<Box<dyn copypasta::ClipboardProvider>>,
-    primary: Option<Box<dyn copypasta::ClipboardProvider>>,
+    regular: Option<Selection>,
+    primary: Option<Selection>,
+    // Field order keeps the display alive until after both selections are closed.
+    _display: OwnedDisplayHandle,
 }
 
 impl SystemClipboard {
+    /// Connect to the selections of a Wayland display. Other platforms open each selection when it
+    /// is first used.
+    ///
+    /// Wayland clients can only set a selection in response to an input event, so the clipboard has
+    /// to see the events from before the first copy.
+    pub(crate) fn new(display: OwnedDisplayHandle) -> Self {
+        let (regular, primary) = wayland_selections(&display).unzip();
+        Self {
+            regular,
+            primary,
+            _display: display,
+        }
+    }
+
     fn selection(
         &mut self,
         kind: ClipboardKind,
@@ -190,7 +206,7 @@ impl SystemClipboard {
         if let Some(provider) = slot {
             return Ok(provider.as_mut());
         }
-        let provider: Box<dyn copypasta::ClipboardProvider> = match kind {
+        let provider: Selection = match kind {
             ClipboardKind::Regular
                 if !cfg!(any(
                     target_os = "android",
@@ -217,6 +233,49 @@ impl SystemClipboard {
         };
         Ok(slot.insert(provider).as_mut())
     }
+}
+
+/// Open the regular and the primary selection of a Wayland display.
+///
+/// They must be dropped before the display.
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "android",
+        target_os = "emscripten"
+    ))
+))]
+fn wayland_selections(display: &OwnedDisplayHandle) -> Option<(Selection, Selection)> {
+    use copypasta::wayland_clipboard::create_clipboards_from_external;
+    use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+
+    let RawDisplayHandle::Wayland(handle) = display.display_handle().ok()?.as_raw() else {
+        return None;
+    };
+    #[expect(
+        unsafe_code,
+        reason = "The clipboard shares winit's Wayland connection"
+    )]
+    // SAFETY: The display is valid, and `SystemClipboard` keeps it until it has dropped both
+    // selections.
+    let (primary, regular) =
+        unsafe { create_clipboards_from_external(handle.display.as_ptr().cast()) };
+    Some((Box::new(regular), Box::new(primary)))
+}
+
+#[cfg(not(all(
+    unix,
+    not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "android",
+        target_os = "emscripten"
+    ))
+)))]
+fn wayland_selections(_: &OwnedDisplayHandle) -> Option<(Selection, Selection)> {
+    None
 }
 
 fn system_error(error: Box<dyn Error + Send + Sync>) -> ClipboardError {

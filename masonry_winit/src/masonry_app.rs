@@ -342,6 +342,13 @@ impl MasonryApp {
         let (signal_sender, signal_receiver) = mpsc::channel::<(WindowId, RenderRootSignal)>();
 
         let on_cpu_fallback = params.on_cpu_fallback.take();
+        // An injected factory must never cause a connection to an unrelated system clipboard. It
+        // replaces this clipboard once the first windows exist.
+        let clipboard = if params.clipboard_factory.is_some() {
+            Clipboard::in_memory()
+        } else {
+            Clipboard::new(SystemClipboard::new(display.clone()))
+        };
         let inner = MasonryAppInner {
             init_params: params,
             is_suspended: true,
@@ -361,7 +368,7 @@ impl MasonryApp {
             last_anim: None,
             window_id_to_handle_id: HashMap::new(),
             windows: HashMap::new(),
-            clipboard: Clipboard::new(SystemClipboard::default()),
+            clipboard,
 
             signal_sender,
             default_properties: Arc::new(default_properties),
@@ -478,9 +485,8 @@ impl MasonryAppParams {
     /// The factory receives the event loop's owned display once the first
     /// windows exist. On failure, reads and writes return the factory error.
     ///
-    /// By default, Masonry opens the system clipboard lazily using copypasta.
-    /// On Unix desktops this uses X11 for both regular and primary selections.
-    /// Install a provider here for native Wayland access.
+    /// By default, Masonry uses the system clipboard, and the primary selection
+    /// on X11 and Wayland.
     pub fn with_clipboard_factory(
         mut self,
         factory: impl FnOnce(OwnedDisplayHandle) -> Result<Box<dyn ClipboardProvider>, ClipboardError>
@@ -823,8 +829,8 @@ impl MasonryApp {
 
     /// Get a shared handle to the provider used for widget copy and paste.
     ///
-    /// The provider from [`MasonryAppParams::with_clipboard_factory`] replaces
-    /// the default one when the first windows are created.
+    /// With [`MasonryAppParams::with_clipboard_factory`], the clipboard is
+    /// empty until the first windows are created.
     pub fn clipboard(&self) -> Clipboard {
         self.inner.clipboard.clone()
     }
