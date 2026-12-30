@@ -45,7 +45,7 @@ copypasta = "0.10.2"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 imaging_vello_cpu = { workspace = true, optional = true }
-softbutter = { git = "https://github.com/DaveWK/softbutter.git", rev = "9c05a327e0e7d77ef92c88ddd59c9675dc44c338", optional = true, default-features = false, features = [
+softbutter = { git = "https://github.com/DaveWK/softbutter.git", rev = "a4781e45796639ba83767bff519f5de72febeeb8", optional = true, default-features = false, features = [
     "x11",
     "x11-dlopen",
     "wayland",

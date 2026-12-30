@@ -4327,6 +4327,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
+name = "r-efi"
+version = "7.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
+
+[[package]]
 name = "radium"
 version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5317,7 +5323,7 @@ dependencies = [
 [[package]]
 name = "softbutter"
 version = "0.5.0"
-source = "git+https://github.com/DaveWK/softbutter.git?rev=9c05a327e0e7d77ef92c88ddd59c9675dc44c338#9c05a327e0e7d77ef92c88ddd59c9675dc44c338"
+source = "git+https://github.com/DaveWK/softbutter.git?rev=a4781e45796639ba83767bff519f5de72febeeb8#a4781e45796639ba83767bff519f5de72febeeb8"
 dependencies = [
  "as-raw-xcb-connection",
  "fastrand",
@@ -5332,6 +5338,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-io-surface",
  "objc2-quartz-core 0.3.2",
+ "r-efi 7.2.0",
  "raw-window-handle",
  "rustix 1.1.7",
  "tiny-xlib",
