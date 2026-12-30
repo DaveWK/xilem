@@ -355,6 +355,13 @@ impl ApplicationHandler<MasonryUserEvent> for MasonryApp {
         };
 
         let Some(window) = self.inner.windows.get_mut(&handle_id) else {
+            // Queued redraws and Destroyed can arrive after close_window.
+            if matches!(
+                event,
+                WinitWindowEvent::Destroyed | WinitWindowEvent::RedrawRequested
+            ) {
+                return;
+            }
             tracing::warn!(
                 ?event,
                 "Got window event for unknown window {:?}",
@@ -718,6 +725,7 @@ impl MasonryAppInner {
             .remove(&window_id)
             .unwrap_or_else(|| panic!("could not find window for id {window_id:?}"));
         self.surfaces.remove(&window_id);
+        self.need_first_frame.retain(|id| *id != window_id);
         let window = self.windows.remove(&window_id).unwrap();
 
         // HACK: When we exit, on some systems (known to happen with Wayland on KDE),
@@ -741,6 +749,13 @@ impl MasonryAppInner {
             };
 
             let Some(handle_id) = self.window_id_to_handle_id.get(&window_id) else {
+                // Closing a window can race its queued redraw requests.
+                if matches!(
+                    signal,
+                    RenderRootSignal::RequestRedraw | RenderRootSignal::RequestAnimFrame
+                ) {
+                    continue;
+                }
                 tracing::warn!(id = ?window_id, signal = ?signal, "Got a signal for an unknown window");
                 continue;
             };
@@ -863,8 +878,9 @@ impl MasonryAppInner {
         // If we're processing a lot of actions, we may have a lot of pending redraws.
         // We batch them up to avoid redundant requests.
         for handle_id in need_redraw {
-            let window = self.windows.get(&handle_id).unwrap();
-            window.handle.request_redraw();
+            if let Some(window) = self.windows.get(&handle_id) {
+                window.handle.request_redraw();
+            }
         }
     }
 

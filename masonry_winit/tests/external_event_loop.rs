@@ -82,6 +82,16 @@ impl ApplicationHandler<MasonryUserEvent> for Probe {
         self.app.resumed(event_loop);
         assert!(self.step.borrow().is_none(), "lost the wake up");
 
+        // Neither the first frame nor the redraws of this window are still due.
+        self.wake_up(event_loop, |ctx| {
+            let window = window();
+            let id = window.id;
+            ctx.create_window(window);
+            ctx.render_root(id)
+                .edit_main_subwindow(|mut root| root.ctx.request_render());
+            ctx.close_window(id);
+        });
+
         self.wake_up(event_loop, |ctx| ctx.exit());
         assert!(event_loop.exiting(), "exit waited for a window event");
         self.completed = true;
