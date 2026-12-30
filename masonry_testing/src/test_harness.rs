@@ -18,7 +18,7 @@
 //!
 //! When adding features to `TestHarness`, we should always strive to give them such a high-level API.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufReader, Cursor};
@@ -147,7 +147,7 @@ pub const PRIMARY_MOUSE: PointerInfo = PointerInfo {
 /// [`assert_render_snapshot`]: crate::assert_render_snapshot
 /// [`insta`]: https://docs.rs/insta/latest/insta/
 #[derive(Debug)]
-pub struct TestHarness<W: Widget> {
+pub struct TestHarness<W: Widget + ?Sized> {
     signal_receiver: mpsc::Receiver<RenderRootSignal>,
     render_root: RenderRoot,
     root_tag: WidgetTag<W>,
@@ -155,7 +155,6 @@ pub struct TestHarness<W: Widget> {
     access_tree: accesskit_consumer::Tree,
     renderer: Option<VelloCpuRenderer>,
     mouse_state: PointerState,
-    window_size: PhysicalSize<u32>,
     root_padding: u32,
     background_color: Color,
     panic_on_rewrite_saturation: bool,
@@ -164,7 +163,7 @@ pub struct TestHarness<W: Widget> {
     root_text_event_queue: VecDeque<TextEvent>,
     has_ime_session: bool,
     ime_rect: (LogicalPosition<f64>, LogicalSize<f64>),
-    clipboard: String,
+    clipboard: Rc<RefCell<String>>,
     title: String,
     _marker: PhantomData<W>,
 }
@@ -217,7 +216,7 @@ pub const ROBOTO: &[u8] = include_bytes!(concat!(
     "/resources/fonts/roboto/Roboto-Regular.ttf"
 ));
 
-impl<W: Widget> TestHarness<W> {
+impl<W: Widget + FromDynWidget + ?Sized> TestHarness<W> {
     // -- MARK: CREATE
     /// Builds harness with given root widget.
     ///
@@ -286,7 +285,9 @@ impl<W: Widget> TestHarness<W> {
             },
             move || root_clock.get(),
         );
-        let root_id = render_root.get_subwindow_root(0).id();
+        let root = render_root.get_subwindow_root(0);
+        let focused = root.ctx().is_window_focused();
+        let root_id = root.id();
         let root_tag = render_root.make_tag_for_widget(root_id);
 
         let mut harness = Self {
@@ -294,10 +295,9 @@ impl<W: Widget> TestHarness<W> {
             render_root,
             root_tag,
             clock,
-            access_tree: accesskit_consumer::Tree::new(dummy_tree_update, false),
+            access_tree: accesskit_consumer::Tree::new(dummy_tree_update, focused),
             renderer: None,
             mouse_state,
-            window_size,
             background_color: params.background_color,
             root_padding: params.root_padding,
             panic_on_rewrite_saturation: params.panic_on_rewrite_saturation,
@@ -306,7 +306,7 @@ impl<W: Widget> TestHarness<W> {
             root_text_event_queue: VecDeque::new(),
             has_ime_session: false,
             ime_rect: Default::default(),
-            clipboard: String::new(),
+            clipboard: Rc::default(),
             title: String::new(),
             _marker: PhantomData,
         };
@@ -685,8 +685,8 @@ impl<W: Widget> TestHarness<W> {
 
         let (width, height) = {
             // Avoid having a zero-sized image.
-            let width = self.window_size.width.max(1) + self.root_padding * 2;
-            let height = self.window_size.height.max(1) + self.root_padding * 2;
+            let width = self.window_size().width.max(1) + self.root_padding * 2;
+            let height = self.window_size().height.max(1) + self.root_padding * 2;
             (width, height)
         };
 
@@ -827,16 +827,33 @@ impl<W: Widget> TestHarness<W> {
         self.ime_rect
     }
 
+    /// Use the same text clipboard across several simulated windows.
+    ///
+    /// The default clipboard is private to this window.
+    pub fn set_clipboard(&mut self, clipboard: Rc<RefCell<String>>) {
+        self.clipboard = clipboard;
+    }
+
     /// Returns the contents of the emulated clipboard.
     ///
     /// This is an empty string by default.
     pub fn clipboard_contents(&self) -> String {
-        self.clipboard.clone()
+        self.clipboard.borrow().clone()
     }
 
     /// Returns the size of the simulated window.
     pub fn window_size(&self) -> PhysicalSize<u32> {
-        self.window_size
+        self.render_root.size()
+    }
+
+    /// Sets the background used by subsequent calls to [`Self::render`].
+    pub fn set_background_color(&mut self, color: Color) {
+        self.background_color = color;
+    }
+
+    /// Sets the title of the simulated window.
+    pub fn set_title(&mut self, title: String) {
+        self.title = title;
     }
 
     /// Returns the title of the simulated window.
@@ -1100,6 +1117,10 @@ impl<W: Widget> TestHarness<W> {
     ///
     /// This will run [rewrite passes](masonry_core::doc::pass_system#rewrite-passes) after the event is processed.
     pub fn process_text_event(&mut self, event: TextEvent) -> Handled {
+        if let TextEvent::WindowFocusChange(focused) = event {
+            self.access_tree
+                .update_host_focus_state_and_process_changes(focused, &mut NoOpTreeChangeHandler);
+        }
         let handled = self.render_root.handle_text_event(event);
         self.process_signals();
         handled
@@ -1113,9 +1134,11 @@ impl<W: Widget> TestHarness<W> {
         self.process_signals();
     }
 
-    // This should be ran after any operation which runs the rewrite passes
-    // (i.e. processing an event, etc.)
-    fn process_signals(&mut self) {
+    /// Processes pending signals after editing the [`RenderRoot`] directly.
+    ///
+    /// This makes actions and other side effects of a view rebuild available
+    /// without injecting an extra event or advancing the clock.
+    pub fn process_signals(&mut self) {
         if self.panic_on_rewrite_saturation && self.render_root.needs_rewrite_passes() {
             panic!("Loop detected in rewrite passes");
         }
@@ -1134,7 +1157,7 @@ impl<W: Widget> TestHarness<W> {
                     self.ime_rect = (position, size);
                 }
                 RenderRootSignal::ClipboardStore(text) => {
-                    self.clipboard = text;
+                    self.clipboard.replace(text);
                 }
                 RenderRootSignal::UnhandledTextEvent(event) => {
                     self.root_text_event_queue.push_back(event);
@@ -1144,7 +1167,6 @@ impl<W: Widget> TestHarness<W> {
                 RenderRootSignal::TakeFocus => (),
                 RenderRootSignal::SetCursor(_) => (),
                 RenderRootSignal::SetSize(physical_size) => {
-                    self.window_size = physical_size;
                     self.process_window_event(WindowEvent::Resize(physical_size));
                 }
                 RenderRootSignal::SetTitle(title) => {
