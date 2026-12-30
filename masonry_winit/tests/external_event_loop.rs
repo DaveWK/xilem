@@ -5,7 +5,7 @@
 
 #![cfg(all(target_os = "linux", feature = "imaging_vello"))]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use imaging_vello::VelloRenderer;
@@ -82,9 +82,23 @@ impl ApplicationHandler<MasonryUserEvent> for Probe {
         self.app.resumed(event_loop);
         assert!(self.step.borrow().is_none(), "lost the wake up");
 
+        let handle = Rc::new(Cell::new(None));
+        let seen = handle.clone();
+        self.wake_up(event_loop, move |ctx| {
+            seen.set(Some(ctx.window(id).handle().id()));
+        });
+        let handle = handle.get().unwrap();
+        let (found, window) = self.app.window_for_handle(handle).unwrap();
+        assert_eq!((found, window.id()), (id, handle), "wrong window");
+        self.wake_up(event_loop, move |ctx| ctx.close_window(id));
+        assert!(
+            self.app.window_for_handle(handle).is_none(),
+            "closed window"
+        );
+
         // Neither the first frame nor the redraws of this window are still due.
         self.wake_up(event_loop, |ctx| {
-            let window = window();
+            let window = new_window();
             let id = window.id;
             ctx.create_window(window);
             ctx.render_root(id)
@@ -100,7 +114,7 @@ impl ApplicationHandler<MasonryUserEvent> for Probe {
     fn window_event(&mut self, _: &ActiveEventLoop, _: HandleId, _: WindowEvent) {}
 }
 
-fn window() -> NewWindow {
+fn new_window() -> NewWindow {
     NewWindow::new(
         Window::default_attributes(),
         Label::new("External loop").prepare().erased(),
@@ -123,7 +137,7 @@ fn external_event_loop() {
         .unwrap();
     let driver = Driver::default();
     let step = driver.step.clone();
-    let window = window();
+    let window = new_window();
     let mut probe = Probe {
         window: window.id,
         app: MasonryApp::new::<VelloRenderer, _>(

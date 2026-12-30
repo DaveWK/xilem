@@ -582,6 +582,18 @@ impl MasonryApp {
         self.inner.is_suspended
     }
 
+    /// Returns the stable Masonry id and native window for a Winit window event.
+    ///
+    /// External event loops can use this before forwarding a raw event to
+    /// [`window_event`](ApplicationHandler::window_event). Unknown and closed
+    /// windows return `None`.
+    pub fn window_for_handle(&self, handle_id: HandleId) -> Option<(WindowId, &WindowHandle)> {
+        self.inner
+            .windows
+            .get(&handle_id)
+            .map(|win| (win.id, win.handle()))
+    }
+
     /// Sets how frames are presented to the user.
     ///
     /// This affects what users commonly know as "VSync".
