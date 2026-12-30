@@ -9,12 +9,12 @@ use std::sync::{Arc, mpsc};
 use accesskit_winit::Adapter;
 use imaging::peniko::Blob;
 use imaging_wgpu::{TextureRenderer, TextureViewTarget};
-use masonry_core::app::{RenderRoot, RenderRootSignal};
+use masonry_core::app::RenderRootSignal;
 use masonry_core::core::{DefaultProperties, WindowEvent};
 use masonry_core::kurbo::{Affine, Rect};
 use masonry_core::util::Instant;
 use tracing::{info, info_span, trace};
-use wgpu::{CommandBuffer, Features};
+use wgpu::Features;
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
 use winit::error::EventLoopError;
@@ -26,15 +26,17 @@ use winit::window::{Window as WindowHandle, WindowId as HandleId};
 
 use crate::clipboard::SystemClipboard;
 use crate::native_input::{ImeRequest, is_input};
+use crate::render_error::{Failure, Frame, RenderStage as Stage};
 use crate::vello_util::{DeviceHandle, RenderContext, RenderSurface};
 use crate::window::{NewWindow, Window, WindowCommand, WindowId};
 use crate::winit_types::WakeUpEvent;
 use crate::{
     AppDriver, Clipboard, ClipboardError, ClipboardKind, ClipboardProvider, DriverCtx, EventLoop,
-    EventLoopProxy, MasonryUserEvent, WgpuContext, WgpuLimits, masonry_resize_direction_to_winit,
+    EventLoopProxy, MasonryUserEvent, RenderError, WgpuContext, WgpuLimits,
+    masonry_resize_direction_to_winit,
 };
 
-type DynRenderer = Box<dyn TextureRenderer<TextureTarget = TextureViewTarget>>;
+pub(crate) type DynRenderer = Box<dyn TextureRenderer<TextureTarget = TextureViewTarget>>;
 
 /// The state of the Masonry application.
 ///
@@ -68,6 +70,15 @@ pub struct MasonryAppParams {
     clipboard_factory: Option<ClipboardFactory>,
 }
 
+pub(crate) struct GpuBackend {
+    render_cx: RenderContext,
+    device: DeviceHandle,
+    renderer: DynRenderer,
+    surfaces: HashMap<HandleId, RenderSurface>,
+    #[cfg(target_os = "macos")]
+    resized_window: Option<HandleId>,
+}
+
 pub(crate) struct MasonryAppInner {
     init_params: MasonryAppParams,
 
@@ -76,11 +87,8 @@ pub(crate) struct MasonryAppInner {
     /// See [`ApplicationHandler::suspended()`] for details.
     is_suspended: bool,
     display: OwnedDisplayHandle,
-    render_cx: RenderContext,
-    device: Option<DeviceHandle>,
-    // TODO - Merge with DeviceHandle?
-    renderer: Option<DynRenderer>,
-    renderer_factory: Box<dyn Fn(DeviceHandle) -> DynRenderer>,
+    gpu: Option<GpuBackend>,
+    renderer_factory: fn(DeviceHandle) -> Result<DynRenderer, Failure>,
     // TODO: Winit doesn't seem to let us create these proxies from within the loop
     // The reasons for this are unclear
     event_loop_proxy: EventLoopProxy,
@@ -89,11 +97,7 @@ pub(crate) struct MasonryAppInner {
 
     window_id_to_handle_id: HashMap<WindowId, HandleId>,
 
-    surfaces: HashMap<HandleId, RenderSurface>,
     windows: HashMap<HandleId, Window>,
-    /// On Metal, we need to track the state of resize requests to avoid jitter.
-    #[cfg(target_os = "macos")]
-    resized_window: Option<HandleId>,
 
     pub(crate) clipboard: Clipboard,
 
@@ -107,6 +111,8 @@ pub(crate) struct MasonryAppInner {
     /// Windows that are scheduled to be created in the next resumed event.
     new_windows: Vec<NewWindow>,
     need_first_frame: Vec<HandleId>,
+    /// Whether [`AppDriver::on_first_windows_created`] has run.
+    started: bool,
     /// Whether to wake up the driver once native windows are available again.
     suspended_wake_up: bool,
 }
@@ -182,26 +188,18 @@ impl MasonryApp {
         Renderer: TextureRenderer<TextureTarget = TextureViewTarget> + 'static,
         Driver: AppDriver + 'static,
     {
-        // TODO - Include TextureRender typename in trace.
-        tracing::debug!("Selected Masonry Winit render backend");
-
-        let render_cx = RenderContext::new(display.clone(), &params);
-
         let (signal_sender, signal_receiver) = mpsc::channel::<(WindowId, RenderRootSignal)>();
-
-        let renderer_factory = |handle: DeviceHandle| -> DynRenderer {
-            Box::new(Renderer::create(handle.adapter, handle.device, handle.queue).unwrap())
-        };
-        let renderer_factory = Box::new(renderer_factory);
 
         let inner = MasonryAppInner {
             init_params: params,
             is_suspended: true,
             display,
-            render_cx,
-            device: None,
-            renderer: None,
-            renderer_factory,
+            gpu: None,
+            renderer_factory: |handle| {
+                let renderer = Renderer::create(handle.adapter, handle.device, handle.queue)
+                    .map_err(|e| Stage::Renderer.failed(e))?;
+                Ok(Box::new(renderer))
+            },
             event_loop_proxy,
             #[cfg(feature = "tracy")]
             frame: None,
@@ -210,10 +208,6 @@ impl MasonryApp {
             last_anim: None,
             window_id_to_handle_id: HashMap::new(),
             windows: HashMap::new(),
-            surfaces: HashMap::new(),
-            #[cfg(target_os = "macos")]
-            resized_window: None,
-
             clipboard: Clipboard::new(SystemClipboard::default()),
 
             signal_sender,
@@ -221,6 +215,7 @@ impl MasonryApp {
             exit: false,
             new_windows,
             need_first_frame: Vec::new(),
+            started: false,
             suspended_wake_up: false,
         };
         Self {
@@ -326,7 +321,8 @@ impl ApplicationHandler<MasonryUserEvent> for MasonryApp {
 
         self.inner.is_suspended = false;
 
-        // Existing surfaces were released on suspend, and are recreated by these redraws.
+        // Existing surfaces were released on suspend. Queued windows get their
+        // own first frame below, independently of these redraws.
         for window in self.inner.windows.values() {
             window.handle.request_redraw();
         }
@@ -340,14 +336,10 @@ impl ApplicationHandler<MasonryUserEvent> for MasonryApp {
             self.inner.clipboard = Clipboard::connect(self.inner.display.clone(), factory);
         }
 
-        // If we have at least one window and we haven't initialized
-        // our GPU handles, we initialize them now.
-        if let Some((_, window)) = self.inner.windows.iter().next()
-            && self.inner.device.is_none()
-        {
-            let handle = window.handle.clone();
-            self.inner.init_device(handle, &mut *self.app_driver);
+        self.inner.init_renderer(&mut *self.app_driver);
 
+        if !self.inner.started && !self.inner.windows.is_empty() {
+            self.inner.started = true;
             let window_ids = self.inner.windows.values().map(|w| w.id).collect();
             self.app_driver.on_first_windows_created(
                 window_ids,
@@ -374,7 +366,9 @@ impl ApplicationHandler<MasonryUserEvent> for MasonryApp {
 
         // All surfaces needs to be cleared when suspended.
         // They will be recreated when resumed.
-        self.inner.surfaces.clear();
+        if let Some(gpu) = &mut self.inner.gpu {
+            gpu.surfaces.clear();
+        }
     }
 
     // --- MARK: WINDOW_EVENT
@@ -386,12 +380,20 @@ impl ApplicationHandler<MasonryUserEvent> for MasonryApp {
         event: WinitWindowEvent,
     ) {
         if self.inner.is_suspended {
+            // Suspended input can include text from the user's IME.
             tracing::warn!(
-                ?event,
+                ?handle_id,
                 "Got window event whilst suspended or before window created"
             );
             return;
         };
+
+        #[cfg(target_os = "macos")]
+        if let Some(gpu) = &mut self.inner.gpu
+            && let Err((id, failure)) = gpu.handle_resize_event(handle_id, &event)
+        {
+            panic!("{}", failure.at(self.inner.windows[&id].id));
+        }
 
         let Some(window) = self.inner.windows.get_mut(&handle_id) else {
             // Queued input, redraws and Destroyed can arrive after close_window.
@@ -412,12 +414,6 @@ impl ApplicationHandler<MasonryUserEvent> for MasonryApp {
             return;
         };
 
-        #[allow(unused_variables, reason = "Used in MacOS only")]
-        let Some(device) = self.inner.device.as_ref() else {
-            tracing::error!("Called MasonryApp::window_event before initializing device");
-            return;
-        };
-
         let _span = info_span!("window_event", window_id = window.id.trace()).entered();
         #[cfg(feature = "tracy")]
         if self.inner.frame.is_none() {
@@ -426,27 +422,6 @@ impl ApplicationHandler<MasonryUserEvent> for MasonryApp {
         window
             .accesskit_adapter
             .process_event(&window.handle, &event);
-
-        // On macOS, interactive resizing needs special presentation behavior on Metal to avoid
-        // visible jitter.
-        #[cfg(target_os = "macos")]
-        match event {
-            WinitWindowEvent::Resized(_)
-            | WinitWindowEvent::RedrawRequested
-            | WinitWindowEvent::Moved(_) => {}
-            _ => {
-                if let Some(surface) = self
-                    .inner
-                    .resized_window
-                    .take()
-                    .and_then(|id| self.inner.surfaces.get_mut(&id))
-                {
-                    self.inner
-                        .render_cx
-                        .on_window_resize_state_change(device, surface, false);
-                }
-            }
-        }
 
         match event {
             event if is_input(&event) => {
@@ -473,6 +448,7 @@ impl ApplicationHandler<MasonryUserEvent> for MasonryApp {
                     .handle_window_event(WindowEvent::Rescale(scale_factor));
             }
             WinitWindowEvent::RedrawRequested => {
+                self.inner.init_renderer(&mut *self.app_driver);
                 self.inner.redraw_window(handle_id);
             }
             WinitWindowEvent::CloseRequested => {
@@ -482,19 +458,12 @@ impl ApplicationHandler<MasonryUserEvent> for MasonryApp {
                 );
             }
             WinitWindowEvent::Resized(size) => {
-                #[cfg(target_os = "macos")]
-                {
-                    self.inner.resized_window = Some(handle_id);
-                    if let Some(surface) = self.inner.surfaces.get_mut(&handle_id) {
-                        self.inner
-                            .render_cx
-                            .on_window_resize_state_change(device, surface, true);
-                    }
-                }
-
                 window
                     .render_root
                     .handle_window_event(WindowEvent::Resize(size));
+                if !drawable(size) {
+                    self.inner.remove_surface(handle_id);
+                }
             }
             _ => (),
         }
@@ -613,22 +582,26 @@ impl MasonryApp {
 
     /// Sets how frames are presented to the user.
     ///
-    /// This affects what users commonly know as "VSync".
+    /// This affects what users commonly know as "VSync". Ignored while
+    /// the window has no surface.
     ///
     /// # Panics
     ///
-    /// If the WGPU device hasn't been initialized yet.
+    /// If the window doesn't exist.
     pub fn set_present_mode(&mut self, window_id: WindowId, present_mode: wgpu::PresentMode) {
-        let Some(device) = self.inner.device.as_ref() else {
-            tracing::error!("Called MasonryApp::set_present_mode before initializing device");
+        let handle_id = self.inner.get_handle_id(window_id);
+        let Some(gpu) = &mut self.inner.gpu else {
             return;
         };
-
-        let handle_id = self.inner.get_handle_id(window_id);
-        let surface = self.inner.surfaces.get_mut(&handle_id).unwrap();
-        self.inner
+        let Some(surface) = gpu.surfaces.get_mut(&handle_id) else {
+            return;
+        };
+        if let Err(failure) = gpu
             .render_cx
-            .set_present_mode(device, surface, present_mode);
+            .set_present_mode(&gpu.device, surface, present_mode)
+        {
+            panic!("{}", failure.at(window_id));
+        }
     }
 
     /// Returns the earliest wakeup needed by a pending widget timer.
@@ -650,25 +623,27 @@ impl MasonryApp {
 
 impl MasonryAppInner {
     // --- MARK: LIFECYCLE
-    fn init_device(&mut self, window_handle: Arc<WindowHandle>, app_driver: &mut dyn AppDriver) {
-        assert!(self.device.is_none(), "device already initialized");
-
-        let device_handle = pollster::block_on(
-            // Create device using the window's backing surface
-            self.render_cx.create_device(window_handle),
-        )
-        .unwrap();
-
-        let wgpu = WgpuContext {
-            instance: &self.render_cx.instance,
-            adapter: &device_handle.adapter,
-            device: &device_handle.device,
-            queue: &device_handle.queue,
+    fn init_renderer(&mut self, app_driver: &mut dyn AppDriver) {
+        if self.gpu.is_some() {
+            return;
+        }
+        let Some(window) = self.windows.values().next() else {
+            return;
         };
-        app_driver.on_wgpu_ready(&wgpu);
+        let gpu = GpuBackend::new(
+            self.display.clone(),
+            &self.init_params,
+            window,
+            self.renderer_factory,
+            app_driver,
+        );
+        self.gpu = Some(gpu.unwrap_or_else(|e| panic!("WGPU setup failed: {}", e.at(window.id))));
+    }
 
-        self.renderer = Some((self.renderer_factory)(device_handle.clone()));
-        self.device = Some(device_handle);
+    fn remove_surface(&mut self, id: HandleId) {
+        if let Some(gpu) = &mut self.gpu {
+            gpu.surfaces.remove(&id);
+        }
     }
 
     pub(crate) fn create_window(&mut self, event_loop: &ActiveEventLoop, new_window: NewWindow) {
@@ -705,6 +680,7 @@ impl MasonryAppInner {
             self.need_first_frame.push(handle.id());
         }
 
+        // TODO - Use Adapter::with_direct_handlers() instead.
         let adapter =
             Adapter::with_event_loop_proxy(event_loop, &handle, self.event_loop_proxy.clone());
         let handle = Arc::new(handle);
@@ -749,7 +725,7 @@ impl MasonryAppInner {
             .window_id_to_handle_id
             .remove(&window_id)
             .unwrap_or_else(|| panic!("could not find window for id {window_id:?}"));
-        self.surfaces.remove(&window_id);
+        self.remove_surface(window_id);
         self.need_first_frame.retain(|id| *id != window_id);
         let window = self.windows.remove(&window_id).unwrap();
 
@@ -891,6 +867,11 @@ impl MasonryAppInner {
             }
         }
 
+        // A newly opened window may be the first one with a drawable size.
+        if !self.need_first_frame.is_empty() {
+            self.init_renderer(app_driver);
+        }
+
         // If an app creates a visible window, we firstly create it as invisible
         // and then render the first frame before making it visible to avoid flashing.
         for handle_id in std::mem::take(&mut self.need_first_frame) {
@@ -915,235 +896,70 @@ impl MasonryAppInner {
 
     // --- MARK: REDRAW
     fn redraw_window(&mut self, handle_id: HandleId) {
-        let Some(device_handle) = self.device.as_ref() else {
-            tracing::error!("Called MasonryApp::redraw before initializing device");
-            return;
-        };
-        let Some(renderer) = self.renderer.as_mut() else {
-            tracing::error!("Called MasonryApp::redraw before initializing renderer");
-            return;
-        };
+        if let Err(error) = self.try_redraw(handle_id) {
+            tracing::error!("Could not present Masonry frame: {error}");
+        }
+    }
 
+    fn try_redraw(&mut self, handle_id: HandleId) -> Result<Frame, RenderError> {
         let _span = info_span!("redraw");
 
         let window = self.windows.get_mut(&handle_id).unwrap();
         let size = window.render_root.size();
-        if size.width == 0 || size.height == 0 {
+        if !drawable(size) {
             // Surface can't have a dimension of zero, remove the stale surface to save memory.
-            self.surfaces.remove(&handle_id);
-            return;
+            self.remove_surface(handle_id);
+            return Ok(Frame::Skipped);
         }
 
-        let surface = Self::get_or_insert_surface(
-            &mut self.surfaces,
-            &mut self.render_cx,
-            handle_id,
-            device_handle,
-            &window.handle,
-            size,
-        );
-
-        Self::apply_animations(&mut window.render_root, &mut self.last_anim);
-
-        let (visual_layers, tree_update) = window.render_root.redraw();
-        // The render root won't send this update again if the frame is skipped below.
-        if let Some(tree_update) = tree_update {
-            window.accesskit_adapter.update_if_active(|| tree_update);
-        }
-
-        let surface = pollster::block_on(surface);
-        let Some(surface_texture) =
-            Self::acquire_surface_texture(surface, window, &self.render_cx, device_handle)
-        else {
-            return;
-        };
-
-        // Stream the layers into the window texture
-        {
-            let _span_render = info_span!("Rendering to Masonry window texture").entered();
-            let target = TextureViewTarget::new(&surface.target_view, size.width, size.height);
-
-            let scale = Affine::scale(window.handle.scale_factor());
-            let background = window.base_color;
-            let mut paint = |sink: &mut dyn imaging::PaintSink| {
-                imaging::Painter::new(sink).fill_rect(
-                    Rect::new(0.0, 0.0, f64::from(size.width), f64::from(size.height)),
-                    background,
-                );
-                visual_layers.replay_transformed(sink, scale);
-            };
-            let res = renderer.render_source_into_texture(&mut paint, target);
-            if let Err(err) = res {
-                tracing::error!("Couldn't render Masonry content into target texture: {err}");
-                return;
-            }
-        }
-
-        let command_buffer =
-            Self::prepare_present_surface(surface, &surface_texture, &device_handle.device);
-        device_handle.queue.submit([command_buffer]);
-
-        // TODO - Move notify before Self::prepare_present_surface()?
-        window.handle.pre_present_notify();
-        device_handle.queue.present(surface_texture);
-
-        // Block until texture is presented onscreen.
-        {
-            let _span_present =
-                tracing::info_span!("Waiting for GPU to finish rendering").entered();
-            device_handle
-                .device
-                .poll(wgpu::PollType::wait_indefinitely())
-                .unwrap();
-        }
-
-        #[cfg(feature = "tracy")]
-        drop(self.frame.take());
-    }
-
-    async fn get_or_insert_surface<'s>(
-        surfaces: &'s mut HashMap<HandleId, RenderSurface>,
-        render_cx: &mut RenderContext,
-        handle_id: HandleId,
-        device_handle: &DeviceHandle,
-        window_handle: &Arc<WindowHandle>,
-        size: PhysicalSize<u32>,
-    ) -> &'s mut RenderSurface {
-        use std::collections::hash_map::Entry;
-
-        // Get the existing surface or create a new one
-        let surface = match surfaces.entry(handle_id) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => {
-                let surface = render_cx.create_surface(
-                    device_handle,
-                    window_handle.clone(),
-                    size.width,
-                    size.height,
-                    wgpu::PresentMode::AutoVsync,
-                );
-                entry.insert(surface.await.unwrap())
-            }
-        };
-
-        #[cfg(target_os = "macos")]
-        render_cx.on_window_resize_state_change(device_handle, surface, true);
-
-        // The window might have been resized, make sure the surface dimensions match.
-        surface.reconfigured = surface.suboptimal;
-        if surface.suboptimal
-            || surface.config.width != size.width
-            || surface.config.height != size.height
-        {
-            render_cx.resize_surface(device_handle, surface, size.width, size.height);
-            surface.suboptimal = false;
-        }
-
-        surface
-    }
-
-    fn acquire_surface_texture(
-        surface: &mut RenderSurface,
-        window: &Window,
-        render_cx: &RenderContext,
-        device_handle: &DeviceHandle,
-    ) -> Option<wgpu::SurfaceTexture> {
-        use wgpu::CurrentSurfaceTexture;
-
-        let mut reconfigured = false;
-        loop {
-            match surface.surface.get_current_texture() {
-                CurrentSurfaceTexture::Success(texture) => {
-                    surface.retrying_timeout = false;
-                    return Some(texture);
-                }
-                CurrentSurfaceTexture::Suboptimal(texture) => {
-                    surface.retrying_timeout = false;
-                    // Reconfigure before the next acquisition, once this texture is gone.
-                    surface.suboptimal = true;
-                    // Request one follow-up frame. If the reconfigured surface is
-                    // also suboptimal, wait for a normal redraw.
-                    if !surface.reconfigured {
-                        window.handle.request_redraw();
-                    }
-                    return Some(texture);
-                }
-                CurrentSurfaceTexture::Outdated if !reconfigured => {
-                    let size = window.handle.inner_size();
-                    render_cx.resize_surface(device_handle, surface, size.width, size.height);
-                    reconfigured = true;
-                }
-                // wgpu recommends skipping the frame in these cases.
-                reason @ (CurrentSurfaceTexture::Timeout | CurrentSurfaceTexture::Occluded) => {
-                    tracing::debug!(
-                        "Skipping frame, swap chain texture not available: '{reason:?}'"
-                    );
-                    // A quiet window may have no more input to trigger a paint.
-                    // Give its last update one more chance, without spinning.
-                    if matches!(reason, CurrentSurfaceTexture::Timeout) && !surface.retrying_timeout
-                    {
-                        surface.retrying_timeout = true;
-                        window.handle.request_redraw();
-                    }
-                    return None;
-                }
-                other if reconfigured => {
-                    // This is a common occurrence on X11 and Xwayland with NVIDIA drivers
-                    // when opening and resizing the window.
-                    tracing::error!(
-                        "Couldn't get swap chain texture after configuring. Cause: '{other:?}'"
-                    );
-                    return None;
-                }
-                other => {
-                    tracing::error!(
-                        "Couldn't get swap chain texture, operation unrecoverable: {other:?}"
-                    );
-                    return None;
-                }
-            }
-        }
-    }
-
-    fn apply_animations(render_root: &mut RenderRoot, last_anim: &mut Option<Instant>) {
         let now = Instant::now();
         // TODO: this calculation uses wall-clock time of the paint call, which
         // potentially has jitter.
         //
         // See https://github.com/linebender/druid/issues/85 for discussion.
-        let last = last_anim.take();
+        let last = self.last_anim.take();
         let elapsed = last.map(|t| now.duration_since(t)).unwrap_or_default();
 
         // Dispatching an event also schedules a redraw for any outstanding
         // paint work. The current frame will already consume that work.
-        if render_root.needs_anim() {
-            render_root.handle_window_event(WindowEvent::AnimFrame(elapsed));
+        if window.render_root.needs_anim() {
+            window
+                .render_root
+                .handle_window_event(WindowEvent::AnimFrame(elapsed));
         }
 
         // If this animation will continue, store the time.
         // If a new animation starts, then it will have zero reported elapsed time.
-        let animation_continues = render_root.needs_anim();
-        *last_anim = animation_continues.then_some(now);
-    }
+        let animation_continues = window.render_root.needs_anim();
+        self.last_anim = animation_continues.then_some(now);
 
-    fn prepare_present_surface(
-        surface: &RenderSurface,
-        surface_texture: &wgpu::SurfaceTexture,
-        device: &wgpu::Device,
-    ) -> CommandBuffer {
-        // Copy the new surface content to the surface.
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("Surface Blit"),
-        });
-        surface.blitter.copy(
-            device,
-            &mut encoder,
-            &surface.target_view,
-            &surface_texture
-                .texture
-                .create_view(&wgpu::TextureViewDescriptor::default()),
-        );
-        encoder.finish()
+        let (visual_layers, tree_update) = window.render_root.redraw();
+        let size = window.render_root.size();
+        let scale = Affine::scale(window.handle.scale_factor());
+        let background = window.base_color;
+        let mut paint = |sink: &mut dyn imaging::PaintSink| {
+            imaging::Painter::new(sink).fill_rect(
+                Rect::new(0.0, 0.0, f64::from(size.width), f64::from(size.height)),
+                background,
+            );
+            visual_layers.replay_transformed(sink, scale);
+        };
+
+        let window = &self.windows[&handle_id];
+        let result = match &mut self.gpu {
+            Some(gpu) => gpu.render(window, &mut paint).map_err(|e| e.at(window.id)),
+            None => Ok(Frame::Skipped),
+        };
+        #[cfg(feature = "tracy")]
+        drop(self.frame.take());
+        if let Some(tree_update) = tree_update {
+            self.windows
+                .get_mut(&handle_id)
+                .unwrap()
+                .accesskit_adapter
+                .update_if_active(|| tree_update);
+        }
+        result
     }
 
     // --- MARK: TIMERS
@@ -1167,6 +983,227 @@ impl MasonryAppInner {
     }
 }
 
+pub(crate) fn drawable(size: PhysicalSize<u32>) -> bool {
+    size.width != 0 && size.height != 0
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Repair {
+    Resize,
+    Recreate,
+}
+
+enum Acquisition<T> {
+    Ready(T, bool),
+    Skip,
+    Retry(Repair),
+}
+
+fn acquire<T>(
+    mut attempt: impl FnMut(Option<Repair>) -> Result<Acquisition<T>, Failure>,
+) -> Result<Option<(T, bool)>, Failure> {
+    let mut repair = None;
+    loop {
+        match attempt(repair)? {
+            Acquisition::Ready(texture, suboptimal) => return Ok(Some((texture, suboptimal))),
+            Acquisition::Skip => return Ok(None),
+            Acquisition::Retry(action) if repair.is_none() => repair = Some(action),
+            Acquisition::Retry(action) => {
+                return Err(Stage::Acquire.failed(format!(
+                    "surface still requires {action:?} after {repair:?}"
+                )));
+            }
+        }
+    }
+}
+
+impl GpuBackend {
+    fn new(
+        display: OwnedDisplayHandle,
+        params: &MasonryAppParams,
+        window: &Window,
+        factory: fn(DeviceHandle) -> Result<DynRenderer, Failure>,
+        app_driver: &mut dyn AppDriver,
+    ) -> Result<Self, Failure> {
+        if wgpu::Instance::enabled_backend_features().is_empty() {
+            return Err(Stage::Instance.failed("no WGPU backend compiled for this platform"));
+        }
+        let render_cx = RenderContext::new(display, params);
+        let device = pollster::block_on(render_cx.create_device(window.handle.clone()))?;
+        app_driver.on_wgpu_ready(&WgpuContext {
+            instance: &render_cx.instance,
+            adapter: &device.adapter,
+            device: &device.device,
+            queue: &device.queue,
+        });
+        let renderer = factory(device.clone())?;
+        Ok(Self {
+            render_cx,
+            device,
+            renderer,
+            surfaces: HashMap::new(),
+            #[cfg(target_os = "macos")]
+            resized_window: None,
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    fn handle_resize_event(
+        &mut self,
+        id: HandleId,
+        event: &WinitWindowEvent,
+    ) -> Result<(), (HandleId, Failure)> {
+        let (id, resizing) = match event {
+            WinitWindowEvent::Resized(size) if drawable(*size) => {
+                self.resized_window = Some(id);
+                (id, true)
+            }
+            WinitWindowEvent::Resized(_)
+            | WinitWindowEvent::RedrawRequested
+            | WinitWindowEvent::Moved(_) => return Ok(()),
+            _ => match self.resized_window.take() {
+                Some(id) => (id, false),
+                None => return Ok(()),
+            },
+        };
+        if let Some(surface) = self.surfaces.get_mut(&id) {
+            self.render_cx
+                .on_window_resize_state_change(&self.device, surface, resizing)
+                .map_err(|e| (id, e))?;
+        }
+        Ok(())
+    }
+
+    // --- MARK: RENDER
+    fn render(
+        &mut self,
+        window: &Window,
+        source: &mut dyn imaging::RenderSource,
+    ) -> Result<Frame, Failure> {
+        let id = window.handle.id();
+        let cx = &self.render_cx;
+        let device = &self.device;
+        let mut size = window.render_root.size();
+        let mut reconfigured = false;
+        let acquired = acquire(|repair| {
+            let mut mode = wgpu::PresentMode::AutoVsync;
+            if let Some(repair) = repair {
+                size = window.handle.inner_size();
+                if !drawable(size) {
+                    self.surfaces.remove(&id);
+                    return Ok(Acquisition::Skip);
+                }
+                if repair == Repair::Recreate
+                    && let Some(previous) = self.surfaces.remove(&id)
+                {
+                    mode = previous.config.present_mode;
+                }
+            }
+            let surface = match self.surfaces.entry(id) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(cx.create_surface(
+                        device,
+                        window.handle.clone(),
+                        size.width,
+                        size.height,
+                        mode,
+                    )?)
+                }
+                std::collections::hash_map::Entry::Occupied(entry) => {
+                    let surface = entry.into_mut();
+                    if surface.reconfigure
+                        || repair == Some(Repair::Resize)
+                        || surface.config.width != size.width
+                        || surface.config.height != size.height
+                    {
+                        cx.resize_surface(device, surface, size.width, size.height)?;
+                        reconfigured = surface.reconfigure;
+                        surface.reconfigure = false;
+                    }
+                    surface
+                }
+            };
+            #[cfg(target_os = "macos")]
+            if self.resized_window == Some(id) {
+                cx.on_window_resize_state_change(device, surface, true)?;
+            }
+            use wgpu::CurrentSurfaceTexture as Current;
+            Ok(match surface.surface.get_current_texture() {
+                Current::Success(texture) => Acquisition::Ready(texture, false),
+                Current::Suboptimal(texture) => Acquisition::Ready(texture, true),
+                Current::Timeout => {
+                    // A quiet window may have no more input to trigger a paint.
+                    // Give its last update one more chance, without spinning.
+                    if !surface.retrying_timeout {
+                        surface.retrying_timeout = true;
+                        window.handle.request_redraw();
+                    }
+                    Acquisition::Skip
+                }
+                Current::Occluded => Acquisition::Skip,
+                Current::Outdated => Acquisition::Retry(Repair::Resize),
+                Current::Lost => Acquisition::Retry(Repair::Recreate),
+                Current::Validation => {
+                    return Err(Stage::Acquire.failed("surface validation failed"));
+                }
+            })
+        })?;
+        let Some((texture, suboptimal)) = acquired else {
+            return Ok(Frame::Skipped);
+        };
+        let surface = self.surfaces.get_mut(&id).unwrap();
+        // Reconfigure before the next acquisition, once this texture is gone.
+        surface.retrying_timeout = false;
+        surface.reconfigure = suboptimal;
+        {
+            let _render_span = tracing::info_span!("Rendering Masonry window").entered();
+            let view = TextureViewTarget::new(&surface.target_view, size.width, size.height);
+            self.renderer
+                .render_source_into_texture(source, view)
+                .map_err(|e| Stage::Paint.failed(e))?;
+        }
+        Self::blit(device, surface, &texture.texture);
+        Self::present_surface(device, texture, &window.handle)?;
+        // Request one follow-up for a usable but suboptimal texture. If the
+        // replacement is also suboptimal, wait for a normal redraw.
+        if suboptimal && !reconfigured {
+            window.handle.request_redraw();
+        }
+        Ok(Frame::Presented)
+    }
+
+    fn blit(handle: &DeviceHandle, surface: &RenderSurface, surface_texture: &wgpu::Texture) {
+        let mut encoder = handle
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Surface Blit"),
+            });
+        surface.blitter.copy(
+            &handle.device,
+            &mut encoder,
+            &surface.target_view,
+            &surface_texture.create_view(&wgpu::TextureViewDescriptor::default()),
+        );
+        handle.queue.submit([encoder.finish()]);
+    }
+
+    fn present_surface(
+        handle: &DeviceHandle,
+        surface_texture: wgpu::SurfaceTexture,
+        window: &WindowHandle,
+    ) -> Result<(), Failure> {
+        window.pre_present_notify();
+        handle.queue.present(surface_texture);
+        let _render_poll_span =
+            tracing::info_span!("Waiting for GPU to finish rendering").entered();
+        handle
+            .device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|e| Stage::Poll.failed(e))?;
+        Ok(())
+    }
+}
+
 // TODO - Move to derived Debug impls
 impl Debug for MasonryApp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1182,7 +1219,6 @@ impl Debug for MasonryAppInner {
             .field("is_suspended", &self.is_suspended)
             .field("event_loop_proxy", &self.event_loop_proxy)
             .field("window_id_to_handle_id", &self.window_id_to_handle_id)
-            .field("surfaces", &self.surfaces)
             .field("windows", &self.windows)
             .field("last_anim", &self.last_anim)
             .field("signal_receiver", &self.signal_receiver)
@@ -1226,4 +1262,39 @@ pub fn run_with<
         app_driver,
         default_properties,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Acquisition, Repair, Stage, acquire};
+
+    #[test]
+    fn acquisition_retries_once_before_paint() {
+        for repair in [Repair::Resize, Repair::Recreate] {
+            for succeed in [true, false] {
+                let mut calls = Vec::new();
+                let result = acquire(|action| {
+                    calls.push(action);
+                    Ok(if succeed && action.is_some() {
+                        Acquisition::Ready(7, true)
+                    } else {
+                        Acquisition::Retry(repair)
+                    })
+                });
+                assert_eq!(calls, [None, Some(repair)]);
+                if succeed {
+                    assert_eq!(result.unwrap(), Some((7, true)));
+                } else {
+                    assert_eq!(result.unwrap_err().stage, Stage::Acquire);
+                }
+            }
+        }
+        assert_eq!(acquire::<()>(|_| Ok(Acquisition::Skip)).unwrap(), None);
+        assert_eq!(
+            acquire::<()>(|_| Err(Stage::Acquire.failed("validation")))
+                .unwrap_err()
+                .stage,
+            Stage::Acquire
+        );
+    }
 }

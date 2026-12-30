@@ -8,14 +8,15 @@
 
 use wgpu::util::{TextureBlitter, TextureBlitterBuilder};
 use wgpu::{
-    self, Adapter, BlendComponent, BlendFactor, BlendState, CompositeAlphaMode, CreateSurfaceError,
-    Device, Features, Instance, MemoryBudgetThresholds, MemoryHints, PresentMode, Queue, Surface,
+    self, Adapter, BlendComponent, BlendFactor, BlendState, CompositeAlphaMode, Device, Features,
+    Instance, MemoryBudgetThresholds, MemoryHints, PresentMode, Queue, Surface,
     SurfaceConfiguration, Texture, TextureFormat, TextureUsages, TextureView,
 };
 use winit::event_loop::OwnedDisplayHandle;
 
 use crate::MasonryAppParams;
 use crate::app_driver::WgpuLimits;
+use crate::render_error::{Failure, RenderStage as Stage};
 
 /// Simple wrapper with convenience methods for Instance.
 #[derive(Debug)]
@@ -46,22 +47,11 @@ pub(crate) struct RenderSurface {
     pub(crate) target_texture: Texture,
     pub(crate) target_view: TextureView,
     pub(crate) blitter: TextureBlitter,
-    pub(crate) suboptimal: bool,
-    /// Whether this frame reconfigured a suboptimal surface.
-    pub(crate) reconfigured: bool,
+    pub(crate) reconfigure: bool,
     pub(crate) retrying_timeout: bool,
     #[cfg(target_os = "macos")]
     pub(crate) resizing: bool,
 }
-
-#[derive(Debug)]
-pub(crate) enum RenderSurfaceError {
-    CreateSurface(CreateSurfaceError),
-    NoCompatibleDevice,
-    UnsupportedSurfaceFormat,
-}
-
-// ---
 
 impl RenderContext {
     /// Creates a render context for windows on the given `display`.
@@ -116,42 +106,36 @@ impl DeviceOptions {
 }
 
 impl RenderContext {
+    fn configure_surface(
+        &self,
+        device: &Device,
+        surface: &Surface<'_>,
+        config: &SurfaceConfiguration,
+    ) -> Result<(), Failure> {
+        validate_size(
+            config.width,
+            config.height,
+            device.limits().max_texture_dimension_2d,
+        )?;
+        surface.configure(device, config);
+        Ok(())
+    }
+
     /// Creates a new surface for the specified window and dimensions.
-    pub(crate) async fn create_surface(
-        &mut self,
+    pub(crate) fn create_surface(
+        &self,
         device_handle: &DeviceHandle,
         window: impl Into<wgpu::SurfaceTarget<'static>>,
         width: u32,
         height: u32,
         present_mode: PresentMode,
-    ) -> Result<RenderSurface, RenderSurfaceError> {
-        self.create_render_surface(
-            device_handle,
-            self.instance
-                .create_surface(window.into())
-                .map_err(RenderSurfaceError::CreateSurface)?,
-            width,
-            height,
-            present_mode,
-        )
-        .await
-    }
-
-    /// Creates a new render surface for the specified window and dimensions.
-    pub(crate) async fn create_render_surface(
-        &mut self,
-        device_handle: &DeviceHandle,
-        surface: Surface<'static>,
-        width: u32,
-        height: u32,
-        present_mode: PresentMode,
-    ) -> Result<RenderSurface, RenderSurfaceError> {
+    ) -> Result<RenderSurface, Failure> {
+        let surface = self
+            .instance
+            .create_surface(window.into())
+            .map_err(|e| Stage::Surface.failed(e))?;
         let capabilities = surface.get_capabilities(&device_handle.adapter);
-        let format = capabilities
-            .formats
-            .into_iter()
-            .find(|it| matches!(it, TextureFormat::Rgba8Unorm | TextureFormat::Bgra8Unorm))
-            .ok_or(RenderSurfaceError::UnsupportedSurfaceFormat)?;
+        let format = surface_format(&capabilities.formats)?;
 
         const PREMUL_BLEND_STATE: BlendState = BlendState {
             alpha: BlendComponent::REPLACE,
@@ -210,22 +194,20 @@ impl RenderContext {
             view_formats: vec![],
             color_space: wgpu::SurfaceColorSpace::Auto,
         };
+        self.configure_surface(&device_handle.device, &surface, &config)?;
         let (target_texture, target_view) = create_targets(width, height, &device_handle.device);
 
-        let surface = RenderSurface {
+        Ok(RenderSurface {
             surface,
             config,
             target_texture,
             target_view,
             blitter,
-            suboptimal: false,
-            reconfigured: false,
+            reconfigure: false,
             retrying_timeout: false,
             #[cfg(target_os = "macos")]
             resizing: false,
-        };
-        self.configure_surface(device_handle, &surface);
-        Ok(surface)
+        })
     }
 
     /// Resizes the surface to the new dimensions.
@@ -235,15 +217,15 @@ impl RenderContext {
         surface: &mut RenderSurface,
         width: u32,
         height: u32,
-    ) {
-        let (texture, view) = create_targets(width, height, &device_handle.device);
-        // TODO: Use clever resize semantics to avoid thrashing the memory allocator during a resize
-        // especially important on metal.
-        surface.target_texture = texture;
-        surface.target_view = view;
+    ) -> Result<(), Failure> {
         surface.config.width = width;
         surface.config.height = height;
-        self.configure_surface(device_handle, surface);
+        self.configure_surface(&device_handle.device, &surface.surface, &surface.config)?;
+        // TODO: Use clever resize semantics to avoid thrashing the memory allocator during a resize
+        // especially important on metal.
+        (surface.target_texture, surface.target_view) =
+            create_targets(width, height, &device_handle.device);
+        Ok(())
     }
 
     /// Handles changes of the window resizing state for a surface.
@@ -256,9 +238,9 @@ impl RenderContext {
         device_handle: &DeviceHandle,
         surface: &mut RenderSurface,
         resizing: bool,
-    ) {
+    ) -> Result<(), Failure> {
         if surface.resizing == resizing {
-            return;
+            return Ok(());
         }
 
         #[allow(
@@ -273,9 +255,9 @@ impl RenderContext {
         }
 
         // The flag affects presentation behavior and must be applied via reconfigure.
-        self.configure_surface(device_handle, surface);
-
+        self.configure_surface(&device_handle.device, &surface.surface, &surface.config)?;
         surface.resizing = resizing;
+        Ok(())
     }
 
     pub(crate) fn set_present_mode(
@@ -283,49 +265,39 @@ impl RenderContext {
         device_handle: &DeviceHandle,
         surface: &mut RenderSurface,
         present_mode: PresentMode,
-    ) {
+    ) -> Result<(), Failure> {
         surface.config.present_mode = present_mode;
-        self.configure_surface(device_handle, surface);
+        self.configure_surface(&device_handle.device, &surface.surface, &surface.config)
     }
 
-    fn configure_surface(&self, device_handle: &DeviceHandle, surface: &RenderSurface) {
-        let device = &device_handle.device;
-        surface.surface.configure(device, &surface.config);
-    }
-
-    /// Creates a compatible device handle id.
+    /// Creates a compatible device handle.
     pub(crate) async fn create_device(
-        &mut self,
+        &self,
         window: impl Into<wgpu::SurfaceTarget<'static>>,
-    ) -> Result<DeviceHandle, RenderSurfaceError> {
+    ) -> Result<DeviceHandle, Failure> {
         let surface = self
             .instance
             .create_surface(window.into())
-            .map_err(RenderSurfaceError::CreateSurface)?;
+            .map_err(|e| Stage::Surface.failed(e))?;
         let compatible_surface = Some(&surface);
 
         let adapter =
             wgpu::util::initialize_adapter_from_env_or_default(&self.instance, compatible_surface)
                 .await
-                .map_err(|_| RenderSurfaceError::NoCompatibleDevice)?;
+                .map_err(|e| Stage::Adapter.failed(e))?;
         let descriptor = self
             .options
             .descriptor(adapter.features(), || adapter.limits());
         let (device, queue) = adapter
             .request_device(&descriptor)
             .await
-            .map_err(|_| RenderSurfaceError::NoCompatibleDevice)?;
+            .map_err(|e| Stage::Device.failed(e))?;
 
-        // We created a disposable surface to specify our wgpu device,
-        // and now we immediately drop it.
-        drop(surface);
-
-        let device_handle = DeviceHandle {
+        Ok(DeviceHandle {
             adapter,
             device,
             queue,
-        };
-        Ok(device_handle)
+        })
     }
 }
 
@@ -357,25 +329,45 @@ fn create_targets(width: u32, height: u32, device: &Device) -> (Texture, Texture
     (target_texture, target_view)
 }
 
-// ---
-
-impl core::fmt::Display for RenderSurfaceError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::CreateSurface(err) => write!(f, "creating surface failed: {err}"),
-            Self::NoCompatibleDevice => write!(f, "no compatible WGPU device found"),
-            Self::UnsupportedSurfaceFormat => write!(f, "unsupported surface format"),
-        }
+fn validate_size(width: u32, height: u32, limit: u32) -> Result<(), Failure> {
+    if width == 0 || height == 0 || width > limit || height > limit {
+        return Err(Stage::Configure.failed(format!(
+            "invalid surface size {width}x{height} (limit {limit})"
+        )));
     }
+    Ok(())
 }
 
-impl std::error::Error for RenderSurfaceError {}
-
-// ---
+fn surface_format(formats: &[TextureFormat]) -> Result<TextureFormat, Failure> {
+    formats
+        .iter()
+        .copied()
+        .find(|it| matches!(it, TextureFormat::Rgba8Unorm | TextureFormat::Bgra8Unorm))
+        .ok_or_else(|| Stage::Format.failed(format!("unsupported surface formats {formats:?}")))
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_surface_setup_reports_the_stage() {
+        assert_eq!(surface_format(&[]).unwrap_err().stage, Stage::Format);
+        assert_eq!(
+            surface_format(&[TextureFormat::R32Float])
+                .unwrap_err()
+                .stage,
+            Stage::Format
+        );
+        assert_eq!(
+            surface_format(&[TextureFormat::R32Float, TextureFormat::Bgra8Unorm]).unwrap(),
+            TextureFormat::Bgra8Unorm
+        );
+        for (w, h) in [(0, 2), (2, 0), (9, 8), (8, 9)] {
+            assert_eq!(validate_size(w, h, 8).unwrap_err().stage, Stage::Configure);
+        }
+        validate_size(8, 8, 8).unwrap();
+    }
 
     #[test]
     fn requested_features_are_intersected_with_adapter_features() {

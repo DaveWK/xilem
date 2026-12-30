@@ -57,7 +57,7 @@ pub enum WgpuLimits {
 
 /// A trait for defining how your app interacts with the Masonry widget tree.
 ///
-/// When launching your app with [`crate::run`], you need to provide
+/// When launching your app with [`crate::run_with`], you need to provide
 /// a type that implements this trait.
 #[expect(unused_variables, reason = "Default impls doesn't use arguments")]
 pub trait AppDriver {
