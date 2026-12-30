@@ -23,7 +23,7 @@ pub struct XilemAppParams<State, Logic> {
     pub(crate) default_properties: Option<DefaultProperties>,
     pub(crate) default_base_color: Color,
     pub(crate) masonry_params: MasonryAppParams,
-    pub(crate) callbacks: Callbacks,
+    pub(crate) callbacks: Callbacks<State>,
 }
 
 impl<State> XilemAppParams<State, Box<dyn FnMut(&mut State) -> Once<WindowView<State>>>> {
@@ -160,6 +160,16 @@ where
     /// Register a callback for each device made available by Masonry.
     pub fn with_on_wgpu_ready(mut self, callback: impl FnMut(&WgpuContext<'_>) + 'static) -> Self {
         self.callbacks.on_wgpu_ready = Some(Box::new(callback));
+        self
+    }
+
+    /// Exit once the state no longer wants the app to run.
+    ///
+    /// Checked after every state mutation (actions, messages, close requests,
+    /// etc.). Without this, the app exits when a window with
+    /// [`exit_on_close`](WindowView::with_exit_on_close) closes.
+    pub fn with_keep_running(mut self, callback: impl Fn(&State) -> bool + 'static) -> Self {
+        self.callbacks.keep_running = Some(Box::new(callback));
         self
     }
 }

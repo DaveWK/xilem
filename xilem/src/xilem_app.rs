@@ -38,15 +38,25 @@ pub struct XilemApp<State: 'static, Logic> {
     rcv_async_action: UnboundedReceiver<AsyncAction>,
     runtime: Arc<tokio::runtime::Runtime>,
     default_base_color: Color,
-    callbacks: Callbacks,
+    callbacks: Callbacks<State>,
 }
 
 /// Optional hooks from [`XilemAppParams`].
-#[derive(Default)]
-pub(crate) struct Callbacks {
+pub(crate) struct Callbacks<State> {
     // Invoked once on startup, after windows creation.
     pub(crate) on_start: Option<Box<StartCallback>>,
     pub(crate) on_wgpu_ready: Option<Box<dyn FnMut(&WgpuContext<'_>)>>,
+    pub(crate) keep_running: Option<Box<dyn Fn(&State) -> bool>>,
+}
+
+impl<State> Default for Callbacks<State> {
+    fn default() -> Self {
+        Self {
+            on_start: None,
+            on_wgpu_ready: None,
+            keep_running: None,
+        }
+    }
 }
 
 struct Window<State: 'static> {
@@ -289,9 +299,7 @@ where
             // 1) `MessageResult::Action` means that the app's state has changed (and so the logic needs to be reran)
             // 2) `MessageResult::RequestRebuild` requires that the app state is *not* rebuilt; this allows
             //     avoiding infinite loops.
-            MessageResult::Action(()) => {
-                self.run_logic(masonry_ctx);
-            }
+            MessageResult::Action(()) => self.state_changed(masonry_ctx),
             MessageResult::RequestRebuild => {
                 window.view.masonry_root.rebuild(
                     &window.view.masonry_root,
@@ -306,6 +314,22 @@ where
                 tracing::info!("Discarding message");
             }
         };
+    }
+
+    fn keep_running(&self) -> bool {
+        self.callbacks
+            .keep_running
+            .as_ref()
+            .is_none_or(|callback| callback(&self.state))
+    }
+
+    fn state_changed(&mut self, ctx: &mut DriverCtx<'_>) {
+        self.run_logic(ctx);
+
+        if !self.keep_running() {
+            // TODO: we should probably call teardown for all windows before exiting => introduce AppDriver::on_exit
+            ctx.exit();
+        }
     }
 }
 
@@ -367,6 +391,9 @@ where
 
             let message_result = self.dispatch_message(window_id, masonry_ctx, id_path, message);
             self.handle_message_result(window_id, masonry_ctx, message_result);
+            if !self.keep_running() {
+                break;
+            }
         }
     }
 
@@ -387,10 +414,9 @@ where
         let view = &self.windows.get(&window_id).unwrap().view;
         let should_exit = view.exit_on_close;
         view.on_close(&mut self.state);
-        self.run_logic(ctx);
+        self.state_changed(ctx);
 
         if should_exit {
-            // TODO: we should probably call teardown for all windows before exiting => introduce AppDriver::on_exit
             ctx.exit();
         }
     }
