@@ -9,14 +9,15 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use imaging_vello::VelloRenderer;
-use masonry::core::{ErasedAction, Widget as _, WidgetId};
+use masonry::core::{ErasedAction, TimerKey, Widget as _, WidgetId};
+use masonry::util::Duration;
 use masonry::widgets::Label;
 use masonry_winit::{
     AppDriver, DriverCtx, EventLoop, MasonryApp, MasonryAppParams, MasonryUserEvent, NewWindow,
     WakeUpEvent, WindowId,
 };
 use winit::application::ApplicationHandler;
-use winit::event::WindowEvent;
+use winit::event::{StartCause, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
 use winit::platform::x11::EventLoopBuilderExtX11;
 use winit::window::{Window, WindowId as HandleId};
@@ -40,6 +41,7 @@ impl AppDriver for Driver {
 
 struct Probe {
     app: MasonryApp,
+    window: WindowId,
     step: Rc<RefCell<Option<Step>>>,
     completed: bool,
 }
@@ -58,6 +60,27 @@ impl Probe {
 impl ApplicationHandler<MasonryUserEvent> for Probe {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         self.app.resumed(event_loop);
+
+        let id = self.window;
+        self.wake_up(event_loop, move |ctx| {
+            ctx.render_root(id).edit_main_subwindow(|mut root| {
+                root.ctx.set_timer(TimerKey::new(0), Duration::ZERO);
+            });
+        });
+        assert!(self.app.next_timer_wakeup().is_some(), "missing timer");
+        self.app.suspended(event_loop);
+        assert_eq!(self.app.next_timer_wakeup(), None, "timer while suspended");
+        self.app.new_events(event_loop, StartCause::Poll);
+        self.app.resumed(event_loop);
+        assert!(self.app.next_timer_wakeup().is_some(), "lost the timer");
+        self.app.new_events(event_loop, StartCause::Poll);
+        assert_eq!(self.app.next_timer_wakeup(), None, "timer did not fire");
+
+        self.app.suspended(event_loop);
+        self.wake_up(event_loop, |_| {});
+        assert!(self.step.borrow().is_some(), "wake up while suspended");
+        self.app.resumed(event_loop);
+        assert!(self.step.borrow().is_none(), "lost the wake up");
 
         self.wake_up(event_loop, |ctx| ctx.exit());
         assert!(event_loop.exiting(), "exit waited for a window event");
@@ -90,12 +113,14 @@ fn external_event_loop() {
         .unwrap();
     let driver = Driver::default();
     let step = driver.step.clone();
+    let window = window();
     let mut probe = Probe {
+        window: window.id,
         app: MasonryApp::new::<VelloRenderer, _>(
             MasonryAppParams::default(),
             event_loop.create_proxy(),
             event_loop.owned_display_handle(),
-            vec![window()],
+            vec![window],
             masonry::theme::default_property_set(),
             driver,
         ),

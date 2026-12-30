@@ -102,6 +102,8 @@ pub(crate) struct MasonryAppInner {
     /// Windows that are scheduled to be created in the next resumed event.
     new_windows: Vec<NewWindow>,
     need_first_frame: Vec<HandleId>,
+    /// Whether to wake up the driver once native windows are available again.
+    suspended_wake_up: bool,
 }
 
 // --- MARK: RUN
@@ -223,6 +225,7 @@ impl MasonryApp {
             exit: false,
             new_windows,
             need_first_frame: Vec::new(),
+            suspended_wake_up: false,
         };
         Self {
             inner,
@@ -269,8 +272,12 @@ impl ApplicationHandler<MasonryUserEvent> for MasonryApp {
     // --- MARK: NEW EVENTS
     /// Delegate method for [`ApplicationHandler::new_events()`].
     fn new_events(&mut self, event_loop: &ActiveEventLoop, _: StartCause) {
-        self.inner.handle_timers();
-        self.finish_event(event_loop);
+        // Winit delivers NewEvents(Init) before the first Resumed event.
+        // Timers and queued signals must wait until windows are active.
+        if !self.inner.is_suspended {
+            self.inner.handle_timers();
+            self.finish_event(event_loop);
+        }
     }
 
     // --- MARK: RESUMED
@@ -284,7 +291,10 @@ impl ApplicationHandler<MasonryUserEvent> for MasonryApp {
 
         self.inner.is_suspended = false;
 
-        // Surfaces for existing windows will be recreated on-demand in the redraw method
+        // Existing surfaces were released on suspend, and are recreated by these redraws.
+        for window in self.inner.windows.values() {
+            window.handle.request_redraw();
+        }
 
         // Create new windows.
         for new_window in std::mem::take(&mut self.inner.new_windows) {
@@ -307,6 +317,9 @@ impl ApplicationHandler<MasonryUserEvent> for MasonryApp {
         }
 
         self.finish_event(event_loop);
+        if std::mem::take(&mut self.inner.suspended_wake_up) && !self.inner.exit {
+            self.user_event(event_loop, WakeUpEvent.into());
+        }
     }
 
     // --- MARK: SUSPENDED
@@ -480,6 +493,9 @@ impl ApplicationHandler<MasonryUserEvent> for MasonryApp {
 
     // --- MARK: USER_EVENT
     /// Delegate method for [`ApplicationHandler::user_event()`].
+    ///
+    /// A wake up received while suspended reaches the driver on resume, once
+    /// its native windows are available.
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: MasonryUserEvent) {
         match event {
             MasonryUserEvent::AccessKit(handle_id, event) => {
@@ -507,6 +523,12 @@ impl ApplicationHandler<MasonryUserEvent> for MasonryApp {
                 }
             }
             MasonryUserEvent::WakeUp(WakeUpEvent) => {
+                // The driver can create windows and immediately issue commands
+                // to them. Wait until native creation is available.
+                if self.inner.is_suspended {
+                    self.inner.suspended_wake_up = true;
+                    return;
+                }
                 self.app_driver
                     .on_wake_up(&mut DriverCtx::new(&mut self.inner, event_loop));
             }
@@ -578,7 +600,11 @@ impl MasonryApp {
     ///
     /// Hosts with their own event loop can combine this with their other wakeup
     /// deadlines when choosing control flow in `about_to_wait`.
+    /// Suspended applications have no timer wakeup until they resume.
     pub fn next_timer_wakeup(&self) -> Option<Instant> {
+        if self.inner.is_suspended {
+            return None;
+        }
         self.inner
             .windows
             .values()
