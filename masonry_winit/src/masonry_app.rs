@@ -11,10 +11,9 @@ use copypasta::nop_clipboard::NopClipboardContext;
 use copypasta::{ClipboardContext, ClipboardProvider};
 use imaging::peniko::Blob;
 use imaging_wgpu::{TextureRenderer, TextureViewTarget};
-use masonry_core::app::{RenderRoot, RenderRootSignal, VisualLayerKind, VisualLayerPlan};
+use masonry_core::app::{RenderRoot, RenderRootSignal};
 use masonry_core::core::keyboard::{Key, KeyState};
 use masonry_core::core::{DefaultProperties, TextEvent, WindowEvent};
-use masonry_core::imaging::record::{Scene, replay_transformed};
 use masonry_core::kurbo::{Affine, Rect};
 use masonry_core::util::Instant;
 use tracing::{info, info_span, trace};
@@ -929,13 +928,21 @@ impl MasonryAppInner {
             return;
         };
 
-        // Compose layers into single scene, then render it to window texture
+        // Stream the layers into the window texture
         {
             let _span_render = info_span!("Rendering to Masonry window texture").entered();
             let target = TextureViewTarget::new(&surface.target_view, size.width, size.height);
 
-            let mut scene = Self::compose_scene(visual_layers, window);
-            let res = renderer.render_source_into_texture(&mut scene, target);
+            let scale = Affine::scale(window.handle.scale_factor());
+            let background = window.base_color;
+            let mut paint = |sink: &mut dyn imaging::PaintSink| {
+                imaging::Painter::new(sink).fill_rect(
+                    Rect::new(0.0, 0.0, f64::from(size.width), f64::from(size.height)),
+                    background,
+                );
+                visual_layers.replay_transformed(sink, scale);
+            };
+            let res = renderer.render_source_into_texture(&mut paint, target);
             if let Err(err) = res {
                 tracing::error!("Couldn't render Masonry content into target texture: {err}");
                 return;
@@ -1087,42 +1094,6 @@ impl MasonryAppInner {
         // If a new animation starts, then it will have zero reported elapsed time.
         let animation_continues = render_root.needs_anim();
         *last_anim = animation_continues.then_some(now);
-    }
-
-    fn compose_scene(visual_layers: VisualLayerPlan, window: &Window) -> Scene {
-        let overlays: Vec<_> = visual_layers
-            .overlay_layers()
-            .map(|layer| {
-                let VisualLayerKind::Scene(scene) = &layer.kind else {
-                    unreachable!("overlay_layers only returns scene layers");
-                };
-                (scene, layer.transform)
-            })
-            .collect();
-        let size = window.render_root.size();
-        let root_layer = visual_layers
-            .root_layer()
-            .expect("paint should always produce a root layer");
-        let VisualLayerKind::Scene(root_scene) = &root_layer.kind else {
-            unreachable!("root_layer always returns a scene layer");
-        };
-
-        let mut composed = Scene::new();
-        {
-            let mut painter = imaging::Painter::new(&mut composed);
-            painter.fill_rect(
-                Rect::new(0.0, 0.0, f64::from(size.width), f64::from(size.height)),
-                window.base_color,
-            );
-
-            let scale = Affine::scale(window.handle.scale_factor());
-            replay_transformed(root_scene, &mut composed, scale);
-            for (scene, transform) in &overlays {
-                replay_transformed(scene, &mut composed, scale * *transform);
-            }
-        }
-
-        composed
     }
 
     fn prepare_present_surface(
