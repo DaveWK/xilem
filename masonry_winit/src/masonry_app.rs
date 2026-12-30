@@ -12,6 +12,7 @@ use imaging_wgpu::{TextureRenderer, TextureViewTarget};
 use masonry_core::app::RenderRootSignal;
 use masonry_core::core::{DefaultProperties, WindowEvent};
 use masonry_core::kurbo::{Affine, Rect};
+use masonry_core::peniko::ImageAlphaType;
 use masonry_core::util::Instant;
 use tracing::{info, info_span, trace};
 use wgpu::Features;
@@ -27,7 +28,7 @@ use winit::window::{Window as WindowHandle, WindowId as HandleId};
 use crate::clipboard::SystemClipboard;
 use crate::native_input::{ImeRequest, is_input};
 use crate::render_error::{Failure, Frame, RenderStage as Stage};
-use crate::vello_util::{DeviceHandle, RenderContext, RenderSurface};
+use crate::vello_util::{BlitTarget, DeviceHandle, RenderContext, RenderSurface};
 use crate::window::{NewWindow, Window, WindowCommand, WindowId};
 use crate::winit_types::WakeUpEvent;
 use crate::{
@@ -66,6 +67,9 @@ pub struct MasonryAppParams {
 
     /// Memory allocation strategy of the WGPU device.
     pub memory_hints: wgpu::MemoryHints,
+
+    /// The alpha encoding written by the texture renderer.
+    pub renderer_alpha_type: ImageAlphaType,
 
     clipboard_factory: Option<ClipboardFactory>,
 }
@@ -257,6 +261,26 @@ impl MasonryAppParams {
         self
     }
 
+    /// Specify the alpha encoding written by the texture renderer.
+    ///
+    /// The default is [`ImageAlphaType::Alpha`] (straight RGBA), as written
+    /// by classic Vello. Renderers writing premultiplied RGBA should select
+    /// [`ImageAlphaType::AlphaPremultiplied`] to avoid multiplying RGB twice.
+    /// This describes the shared renderer, independent of each window's
+    /// transparency request.
+    ///
+    /// ```
+    /// use masonry::peniko::ImageAlphaType;
+    /// use masonry_winit::MasonryAppParams;
+    ///
+    /// let params = MasonryAppParams::default()
+    ///     .with_renderer_alpha_type(ImageAlphaType::AlphaPremultiplied);
+    /// ```
+    pub fn with_renderer_alpha_type(mut self, alpha_type: ImageAlphaType) -> Self {
+        self.renderer_alpha_type = alpha_type;
+        self
+    }
+
     /// Install a clipboard for all windows.
     ///
     /// The factory receives the event loop's owned display once the first
@@ -282,6 +306,7 @@ impl Debug for MasonryAppParams {
             .field("requested_features", &self.requested_features)
             .field("requested_limits", &self.requested_limits)
             .field("memory_hints", &self.memory_hints)
+            .field("renderer_alpha_type", &self.renderer_alpha_type)
             .finish_non_exhaustive()
     }
 }
@@ -293,6 +318,7 @@ impl Default for MasonryAppParams {
             requested_features: Features::empty(),
             requested_limits: WgpuLimits::Default,
             memory_hints: wgpu::MemoryHints::default(),
+            renderer_alpha_type: ImageAlphaType::Alpha,
             clipboard_factory: None,
         }
     }
@@ -659,8 +685,8 @@ impl MasonryAppInner {
             return;
         }
 
-        // TODO: move this check to modification of base_color once winit exposes window transparency state
-        if !new_window.attributes.transparent && new_window.base_color.components[3] != 1. {
+        let transparent = new_window.attributes.transparent;
+        if !transparent && new_window.base_color.components[3] != 1. {
             tracing::warn!(
                 window_id = ?new_window.id,
                 "New window with non-opaque base color doesn't support transparency - \
@@ -702,6 +728,7 @@ impl MasonryAppInner {
             self.signal_sender.clone(),
             self.default_properties.clone(),
             new_window.base_color,
+            transparent,
             visible,
             size,
             scale_factor,
@@ -1107,6 +1134,7 @@ impl GpuBackend {
                         size.width,
                         size.height,
                         mode,
+                        window.transparent,
                     )?)
                 }
                 std::collections::hash_map::Entry::Occupied(entry) => {
@@ -1155,14 +1183,15 @@ impl GpuBackend {
         // Reconfigure before the next acquisition, once this texture is gone.
         surface.retrying_timeout = false;
         surface.reconfigure = suboptimal;
+        let target = &surface.intermediate;
         {
             let _render_span = tracing::info_span!("Rendering Masonry window").entered();
-            let view = TextureViewTarget::new(&surface.target_view, size.width, size.height);
+            let view = TextureViewTarget::new(&target.view, size.width, size.height);
             self.renderer
                 .render_source_into_texture(source, view)
                 .map_err(|e| Stage::Paint.failed(e))?;
         }
-        Self::blit(device, surface, &texture.texture);
+        Self::blit(device, target, &texture.texture);
         Self::present_surface(device, texture, &window.handle)?;
         // Request one follow-up for a usable but suboptimal texture. If the
         // replacement is also suboptimal, wait for a normal redraw.
@@ -1172,16 +1201,15 @@ impl GpuBackend {
         Ok(Frame::Presented)
     }
 
-    fn blit(handle: &DeviceHandle, surface: &RenderSurface, surface_texture: &wgpu::Texture) {
+    fn blit(handle: &DeviceHandle, target: &BlitTarget, surface_texture: &wgpu::Texture) {
         let mut encoder = handle
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("Surface Blit"),
             });
-        surface.blitter.copy(
-            &handle.device,
+        target.blitter.copy(
             &mut encoder,
-            &surface.target_view,
+            &target.binding,
             &surface_texture.create_view(&wgpu::TextureViewDescriptor::default()),
         );
         handle.queue.submit([encoder.finish()]);

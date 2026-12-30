@@ -6,11 +6,13 @@
 //! This module is based on [`vello::util`](https://docs.rs/vello/latest/vello/util/index.html) module with modifications
 //! for transparent surfaces.
 
-use wgpu::util::{TextureBlitter, TextureBlitterBuilder};
+mod blit;
+
+use masonry_core::peniko::ImageAlphaType;
 use wgpu::{
-    self, Adapter, BlendComponent, BlendFactor, BlendState, CompositeAlphaMode, Device, Features,
-    Instance, MemoryBudgetThresholds, MemoryHints, PresentMode, Queue, Surface,
-    SurfaceConfiguration, Texture, TextureFormat, TextureUsages, TextureView,
+    self, Adapter, CompositeAlphaMode, Device, Features, Instance, MemoryBudgetThresholds,
+    MemoryHints, PresentMode, Queue, Surface, SurfaceConfiguration, TextureFormat, TextureUsages,
+    TextureView,
 };
 use winit::event_loop::OwnedDisplayHandle;
 
@@ -30,6 +32,7 @@ struct DeviceOptions {
     requested_features: Features,
     requested_limits: WgpuLimits,
     memory_hints: MemoryHints,
+    renderer_premultiplied: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -39,14 +42,23 @@ pub(crate) struct DeviceHandle {
     pub(crate) queue: Queue,
 }
 
+/// The texture that a renderer draws into, and the resources to copy it to the surface.
+///
+/// Renderers can need texture usages beyond a color attachment, and the
+/// surface can require a conversion.
+#[derive(Debug)]
+pub(crate) struct BlitTarget {
+    pub(crate) view: TextureView,
+    pub(crate) blitter: blit::Blitter,
+    pub(crate) binding: wgpu::BindGroup,
+}
+
 /// Combination of surface and its configuration.
 #[derive(Debug)]
 pub(crate) struct RenderSurface {
     pub(crate) surface: Surface<'static>,
     pub(crate) config: SurfaceConfiguration,
-    pub(crate) target_texture: Texture,
-    pub(crate) target_view: TextureView,
-    pub(crate) blitter: TextureBlitter,
+    pub(crate) intermediate: BlitTarget,
     pub(crate) reconfigure: bool,
     pub(crate) retrying_timeout: bool,
     #[cfg(target_os = "macos")]
@@ -80,11 +92,37 @@ impl From<&MasonryAppParams> for DeviceOptions {
             requested_features: params.requested_features,
             requested_limits: params.requested_limits.clone(),
             memory_hints: params.memory_hints.clone(),
+            renderer_premultiplied: params.renderer_alpha_type
+                == ImageAlphaType::AlphaPremultiplied,
         }
     }
 }
 
 impl DeviceOptions {
+    // Prefer an explicit mode matching the renderer. WGPU's Auto only
+    // considers Opaque and Inherit, neither guarantees transparency.
+    fn surface_alpha(
+        &self,
+        transparent: bool,
+        modes: &[CompositeAlphaMode],
+    ) -> Result<CompositeAlphaMode, Failure> {
+        use CompositeAlphaMode::{Auto, Inherit, Opaque, PostMultiplied, PreMultiplied};
+        let (preferred, alternate) = if self.renderer_premultiplied {
+            (PreMultiplied, PostMultiplied)
+        } else {
+            (PostMultiplied, PreMultiplied)
+        };
+        let preference = if transparent {
+            [preferred, alternate, Inherit, Opaque, Auto]
+        } else {
+            [Opaque, Inherit, preferred, alternate, Auto]
+        };
+        preference
+            .into_iter()
+            .find(|mode| modes.contains(mode))
+            .ok_or_else(|| Stage::Format.failed("no supported surface alpha mode"))
+    }
+
     fn descriptor(
         &self,
         supported_features: Features,
@@ -129,60 +167,28 @@ impl RenderContext {
         width: u32,
         height: u32,
         present_mode: PresentMode,
+        transparent: bool,
     ) -> Result<RenderSurface, Failure> {
         let surface = self
             .instance
             .create_surface(window.into())
             .map_err(|e| Stage::Surface.failed(e))?;
         let capabilities = surface.get_capabilities(&device_handle.adapter);
+
+        let alpha_mode = self
+            .options
+            .surface_alpha(transparent, &capabilities.alpha_modes)?;
+        if transparent
+            && matches!(
+                alpha_mode,
+                CompositeAlphaMode::Opaque | CompositeAlphaMode::Auto
+            )
+        {
+            tracing::warn!(?alpha_mode, "No transparent surface mode available");
+        }
+        let device = &device_handle.device;
         let format = surface_format(&capabilities.formats)?;
-
-        const PREMUL_BLEND_STATE: BlendState = BlendState {
-            alpha: BlendComponent::REPLACE,
-            color: BlendComponent {
-                src_factor: BlendFactor::SrcAlpha,
-                dst_factor: BlendFactor::Zero,
-                operation: wgpu::BlendOperation::Add,
-            },
-        };
-        // TODO: check if the window is transparent then set alpha_mode accordingly
-        // also, Opaque mode may help in saving power.
-        // blocked on winit not exposing a way to check for transparency
-        let (alpha_mode, blitter) = if capabilities
-            .alpha_modes
-            .contains(&CompositeAlphaMode::PostMultiplied)
-        {
-            (
-                CompositeAlphaMode::PostMultiplied,
-                TextureBlitter::new(&device_handle.device, format),
-            )
-        } else if capabilities
-            .alpha_modes
-            .contains(&CompositeAlphaMode::PreMultiplied)
-        {
-            (
-                CompositeAlphaMode::PreMultiplied,
-                TextureBlitterBuilder::new(&device_handle.device, format)
-                    .blend_state(PREMUL_BLEND_STATE)
-                    .build(),
-            )
-        } else {
-            // TODO: check if the only available mode is Inherit then log info that postmultipled blit is being used
-            // TODO: check if non-opaque base color is used on unsupported device then warn
-            let texture_blitter =
-                if cfg!(windows) && device_handle.adapter.get_info().name.contains("AMD") {
-                    tracing::info!(
-                        "on Windows with AMD GPUs use premultiplied blitting even on opaque surface"
-                    );
-                    TextureBlitterBuilder::new(&device_handle.device, format)
-                        .blend_state(PREMUL_BLEND_STATE)
-                        .build()
-                } else {
-                    TextureBlitter::new(&device_handle.device, format)
-                };
-            (CompositeAlphaMode::Auto, texture_blitter)
-        };
-
+        tracing::debug!(?format, ?alpha_mode, "Masonry surface target");
         let config = SurfaceConfiguration {
             usage: TextureUsages::RENDER_ATTACHMENT,
             format,
@@ -194,15 +200,25 @@ impl RenderContext {
             view_formats: vec![],
             color_space: wgpu::SurfaceColorSpace::Auto,
         };
-        self.configure_surface(&device_handle.device, &surface, &config)?;
-        let (target_texture, target_view) = create_targets(width, height, &device_handle.device);
+        self.configure_surface(device, &surface, &config)?;
+        let blitter = blit::Blitter::new(
+            device,
+            format,
+            self.options.renderer_premultiplied,
+            transparent,
+            alpha_mode,
+        );
+        let (view, binding) = create_targets(width, height, device, &blitter);
+        let intermediate = BlitTarget {
+            view,
+            blitter,
+            binding,
+        };
 
         Ok(RenderSurface {
             surface,
             config,
-            target_texture,
-            target_view,
-            blitter,
+            intermediate,
             reconfigure: false,
             retrying_timeout: false,
             #[cfg(target_os = "macos")]
@@ -221,10 +237,9 @@ impl RenderContext {
         surface.config.width = width;
         surface.config.height = height;
         self.configure_surface(&device_handle.device, &surface.surface, &surface.config)?;
-        // TODO: Use clever resize semantics to avoid thrashing the memory allocator during a resize
-        // especially important on metal.
-        (surface.target_texture, surface.target_view) =
-            create_targets(width, height, &device_handle.device);
+        let target = &mut surface.intermediate;
+        (target.view, target.binding) =
+            create_targets(width, height, &device_handle.device, &target.blitter);
         Ok(())
     }
 
@@ -301,13 +316,14 @@ impl RenderContext {
     }
 }
 
-/// Masonry renders into an intermediate texture because surface textures are not suitable for all
-/// backend paths directly.
-///
-/// The Vello path needs storage binding for compute-based rendering, while the Vello Hybrid path
-/// renders through a color attachment. We therefore provision one intermediate texture that
-/// supports both backends and then blit to the surface.
-fn create_targets(width: u32, height: u32, device: &Device) -> (Texture, TextureView) {
+/// Classic Vello requires storage binding. Other renderers may need
+/// the blitter to convert between color formats or alpha encodings.
+fn create_targets(
+    width: u32,
+    height: u32,
+    device: &Device,
+    blitter: &blit::Blitter,
+) -> (TextureView, wgpu::BindGroup) {
     let target_texture = device.create_texture(&wgpu::TextureDescriptor {
         label: None,
         size: wgpu::Extent3d {
@@ -326,7 +342,8 @@ fn create_targets(width: u32, height: u32, device: &Device) -> (Texture, Texture
         view_formats: &[],
     });
     let target_view = target_texture.create_view(&wgpu::TextureViewDescriptor::default());
-    (target_texture, target_view)
+    let binding = blitter.bind(device, &target_view);
+    (target_view, binding)
 }
 
 fn validate_size(width: u32, height: u32, limit: u32) -> Result<(), Failure> {
@@ -349,6 +366,45 @@ fn surface_format(formats: &[TextureFormat]) -> Result<TextureFormat, Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alpha_mode_depends_on_the_window_and_its_surface() {
+        use CompositeAlphaMode::{Auto, Inherit, Opaque, PostMultiplied, PreMultiplied};
+        let options = DeviceOptions::default();
+        let both = [PreMultiplied, Opaque, PostMultiplied, Inherit];
+        for (modes, opaque, transparent) in [
+            (both.as_slice(), Opaque, PostMultiplied),
+            (&[Inherit, Opaque, PreMultiplied], Opaque, PreMultiplied),
+            (&[Opaque, Inherit], Opaque, Inherit),
+            (&[Opaque], Opaque, Opaque),
+            (&[Inherit], Inherit, Inherit),
+            (&[Auto], Auto, Auto),
+            (&[PreMultiplied], PreMultiplied, PreMultiplied),
+            (&[PostMultiplied], PostMultiplied, PostMultiplied),
+        ] {
+            assert_eq!(options.surface_alpha(false, modes).unwrap(), opaque);
+            assert_eq!(options.surface_alpha(true, modes).unwrap(), transparent);
+        }
+        assert_eq!(
+            options.surface_alpha(true, &[]).unwrap_err().stage,
+            Stage::Format
+        );
+    }
+
+    #[test]
+    fn premultiplied_renderers_prefer_a_matching_surface() {
+        use CompositeAlphaMode::{Opaque, PostMultiplied, PreMultiplied};
+        let modes = [PostMultiplied, Opaque, PreMultiplied];
+        let mut options = DeviceOptions::default();
+        assert_eq!(options.surface_alpha(true, &modes).unwrap(), PostMultiplied);
+        options.renderer_premultiplied = true;
+        assert_eq!(options.surface_alpha(true, &modes).unwrap(), PreMultiplied);
+        assert_eq!(options.surface_alpha(false, &modes).unwrap(), Opaque);
+        assert_eq!(
+            options.surface_alpha(true, &[PostMultiplied]).unwrap(),
+            PostMultiplied
+        );
+    }
 
     #[test]
     fn invalid_surface_setup_reports_the_stage() {

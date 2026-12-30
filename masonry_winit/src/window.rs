@@ -108,6 +108,9 @@ pub struct Window {
     pub(crate) ime: ImeState,
     pub(crate) render_root: RenderRoot,
     pub(crate) base_color: Color,
+    // Winit consumes this attribute and has no corresponding getter. Keep
+    // the request across resizes, suspend/resume and surface recreation.
+    pub(crate) transparent: bool,
     first_frame: Option<Vec<WindowCommand>>,
 }
 
@@ -161,6 +164,7 @@ impl Window {
         signal_sender: Sender<(WindowId, RenderRootSignal)>,
         default_properties: Arc<DefaultProperties>,
         base_color: Color,
+        transparent: bool,
         visible: bool,
         size: PhysicalSize<u32>,
         scale_factor: f64,
@@ -186,6 +190,7 @@ impl Window {
                 },
             ),
             base_color,
+            transparent,
             first_frame: visible.then(Vec::new),
         }
     }
@@ -234,6 +239,7 @@ impl Debug for Window {
             .field("event_reducer", &self.event_reducer)
             .field("render_root", &self.render_root)
             .field("base_color", &self.base_color)
+            .field("transparent", &self.transparent)
             .finish_non_exhaustive()
     }
 }
@@ -272,8 +278,9 @@ impl NewWindow {
     /// Masonry's current default theme assumes that this will be a very dark color for sufficient contrast.
     /// This is most useful for apps which want to for example support light mode.
     ///
-    /// Please note that it is not currently supported to modify this once the app is running.
-    /// This is not a fundamental limitation, and is only due to missing api design.
+    /// For translucency, also request [`WindowAttributes::with_transparent`]
+    /// at creation. A GPU surface can expose straight or premultiplied alpha,
+    /// or inherit native compositing. Support depends on the platform.
     pub fn with_base_color(mut self, base_color: Color) -> Self {
         self.base_color = base_color;
         self
