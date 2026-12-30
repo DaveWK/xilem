@@ -114,6 +114,7 @@
 //! The following crate [feature flags](https://doc.rust-lang.org/cargo/reference/features.html#dependency-features) are available:
 //!
 //! * `default`: Enables the default features of [Masonry][masonry] and [Masonry Winit][masonry_winit].
+//! * `testing` enables the headless `testing::AppHarness` for multi-window applications.
 //!
 //! [accesskit_docs]: masonry::accesskit
 //! [Parley]: masonry::parley
@@ -165,6 +166,8 @@ pub use xilem_masonry::{
 };
 
 mod proxy;
+#[cfg(feature = "testing")]
+pub mod testing;
 mod window_options;
 mod window_view;
 mod xilem_app;

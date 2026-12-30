@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use imaging_vello::VelloRenderer;
 use imaging_wgpu::{TextureRenderer, TextureViewTarget};
+use masonry::app::RenderRoot;
 use masonry::core::{ErasedAction, WidgetId};
 use masonry::peniko::Color;
 use masonry::theme::default_property_set;
@@ -25,18 +26,60 @@ use crate::proxy::{ProxyFn, WindowProxy};
 use crate::window_view::{WindowView, WindowViewState};
 use crate::{ViewCtx, XilemAppParams};
 
+// Keep window-system operations separate from view reconciliation and message
+// routing. A headless host needs only a RenderRoot for each live window.
+pub(crate) trait DriverHost {
+    fn render_root(&mut self, id: WindowId) -> &mut RenderRoot;
+    fn create_window(&mut self, window: NewWindow);
+    fn update_window<State>(
+        &mut self,
+        view: &WindowView<State>,
+        prev: &WindowView<State>,
+    ) -> &mut RenderRoot;
+    fn close_window(&mut self, id: WindowId);
+    fn exit(&mut self);
+}
+
+impl DriverHost for DriverCtx<'_> {
+    fn render_root(&mut self, id: WindowId) -> &mut RenderRoot {
+        self.render_root(id)
+    }
+
+    fn create_window(&mut self, window: NewWindow) {
+        self.create_window(window);
+    }
+
+    fn update_window<State>(
+        &mut self,
+        view: &WindowView<State>,
+        prev: &WindowView<State>,
+    ) -> &mut RenderRoot {
+        let window = self.window(view.id);
+        view.update_window(prev, window);
+        window.render_root()
+    }
+
+    fn close_window(&mut self, id: WindowId) {
+        self.close_window(id);
+    }
+
+    fn exit(&mut self) {
+        self.exit();
+    }
+}
+
 /// The composition root of Xilem's Masonry backend.
 ///
 /// Owns the root state, the root view (kind of), the window state, the event loop proxy,
 /// the tokio runtime, etc.
 pub struct XilemApp<State: 'static, Logic> {
-    state: State,
+    pub(crate) state: State,
     logic: Logic,
     windows: HashMap<WindowId, Window<State>>,
     wake_up_proxy: Arc<ProxyFn>,
     snd_async_action: UnboundedSender<AsyncAction>,
     rcv_async_action: UnboundedReceiver<AsyncAction>,
-    runtime: Arc<tokio::runtime::Runtime>,
+    pub(crate) runtime: Arc<tokio::runtime::Runtime>,
     default_base_color: Color,
     callbacks: Callbacks<State>,
 }
@@ -60,6 +103,8 @@ impl<State> Default for Callbacks<State> {
 }
 
 struct Window<State: 'static> {
+    // Teardown follows the previous logic iteration, independent of hash order.
+    order: usize,
     view: WindowView<State>,
     view_ctx: ViewCtx,
     view_state: WindowViewState,
@@ -132,29 +177,35 @@ where
         params: XilemAppParams<State, Logic>,
         proxy: EventLoopProxy<WinitEvent>,
     ) -> (Self, Vec<NewWindow>, MasonryAppParams) {
-        {
-            let (snd_async_action, rcv_async_action) = tokio::sync::mpsc::unbounded_channel();
-            let wake_up_proxy = Arc::new(move || {
-                proxy
-                    .send_event(WakeUpEvent.into())
-                    .map_err(|_| EventLoopClosed(WakeUpEvent))
-            });
-            let mut driver = Self {
-                state: params.state,
-                logic: params.logic,
-                windows: HashMap::new(),
-                wake_up_proxy,
-                snd_async_action,
-                rcv_async_action,
-                runtime: params.runtime,
-                default_base_color: params.default_base_color,
-                callbacks: params.callbacks,
-            };
-            let windows: Vec<_> = (driver.logic)(&mut driver.state)
-                .map(|view| driver.build_window(view))
-                .collect();
-            (driver, windows, params.masonry_params)
-        }
+        let wake_up_proxy = Arc::new(move || {
+            proxy
+                .send_event(WakeUpEvent.into())
+                .map_err(|_| EventLoopClosed(WakeUpEvent))
+        });
+        Self::new(params, wake_up_proxy)
+    }
+
+    pub(crate) fn new(
+        params: XilemAppParams<State, Logic>,
+        wake_up_proxy: Arc<ProxyFn>,
+    ) -> (Self, Vec<NewWindow>, MasonryAppParams) {
+        let (snd_async_action, rcv_async_action) = tokio::sync::mpsc::unbounded_channel();
+        let mut driver = Self {
+            state: params.state,
+            logic: params.logic,
+            windows: HashMap::new(),
+            wake_up_proxy,
+            snd_async_action,
+            rcv_async_action,
+            runtime: params.runtime,
+            default_base_color: params.default_base_color,
+            callbacks: params.callbacks,
+        };
+        let windows: Vec<_> = (driver.logic)(&mut driver.state)
+            .enumerate()
+            .map(|(order, view)| driver.build_window(order, view))
+            .collect();
+        (driver, windows, params.masonry_params)
     }
 }
 
@@ -164,7 +215,7 @@ where
     Logic: FnMut(&mut State) -> WindowIter,
     WindowIter: Iterator<Item = WindowView<State>>,
 {
-    fn build_window(&mut self, mut window_view: WindowView<State>) -> NewWindow {
+    fn build_window(&mut self, order: usize, mut window_view: WindowView<State>) -> NewWindow {
         window_view
             .base_color
             .get_or_insert(self.default_base_color);
@@ -179,6 +230,7 @@ where
         self.windows.insert(
             window_view.id,
             Window {
+                order,
                 view: window_view,
                 view_ctx,
                 view_state,
@@ -187,28 +239,20 @@ where
         new_window.0
     }
 
-    pub(crate) fn create_window(
-        &mut self,
-        driver_ctx: &mut DriverCtx<'_>,
-        view: WindowView<State>,
-    ) {
-        driver_ctx.create_window(self.build_window(view));
-    }
-
-    fn close_window(&mut self, window_id: WindowId, ctx: &mut DriverCtx<'_>) {
+    fn close_window(&mut self, window_id: WindowId, ctx: &mut impl DriverHost) {
         let window = self.windows.get_mut(&window_id).unwrap();
-        window.view.teardown(
+        window.view.masonry_root.teardown(
             &mut window.view_state,
             &mut window.view_ctx,
-            ctx.window(window_id),
+            ctx.render_root(window_id),
         );
         self.windows.remove(&window_id);
         ctx.close_window(window_id);
     }
 
-    fn run_logic(&mut self, driver_ctx: &mut DriverCtx<'_>) {
+    fn run_logic(&mut self, driver_ctx: &mut impl DriverHost) {
         let mut returned_ids = HashSet::new();
-        for next_view in (self.logic)(&mut self.state) {
+        for (order, mut next_view) in (self.logic)(&mut self.state).enumerate() {
             if !returned_ids.insert(next_view.id) {
                 tracing::error!(
                     window_id = next_view.id.trace(),
@@ -219,29 +263,28 @@ where
 
             match self.windows.get_mut(&next_view.id) {
                 Some(Window {
+                    order: previous_order,
                     view,
                     view_ctx,
                     view_state,
                 }) => {
-                    next_view.rebuild(
-                        view,
-                        view_state,
-                        view_ctx,
-                        driver_ctx.window(next_view.id),
-                        &mut self.state,
-                    );
+                    next_view.base_color.get_or_insert(self.default_base_color);
+                    *previous_order = order;
+                    let root = driver_ctx.update_window(&next_view, view);
+                    next_view.rebuild_root(view, view_state, view_ctx, root, &mut self.state);
                     *view = next_view;
                 }
-                None => self.create_window(driver_ctx, next_view),
+                None => driver_ctx.create_window(self.build_window(order, next_view)),
             }
         }
 
-        let to_be_closed: Vec<_> = self
+        let mut to_be_closed: Vec<_> = self
             .windows
             .keys()
             .copied()
             .filter(|id| !returned_ids.contains(id))
             .collect();
+        to_be_closed.sort_unstable_by_key(|id| self.windows[id].order);
         for window_id in to_be_closed {
             self.close_window(window_id, driver_ctx);
         }
@@ -257,7 +300,7 @@ where
     fn dispatch_message(
         &mut self,
         window_id: WindowId,
-        masonry_ctx: &mut DriverCtx<'_>,
+        masonry_ctx: &mut impl DriverHost,
         id_path: Vec<ViewId>,
         message: DynMessage,
     ) -> MessageResult<()> {
@@ -270,10 +313,10 @@ where
             id_path,
             message,
         );
-        let res = window.view.message(
+        let res = window.view.masonry_root.message(
             &mut window.view_state,
             &mut message_context,
-            masonry_ctx.window(window_id),
+            masonry_ctx.render_root(window_id),
             &mut self.state,
         );
         // TODO: Handle `_message` somehow?
@@ -286,7 +329,7 @@ where
     fn handle_message_result(
         &mut self,
         window_id: WindowId,
-        masonry_ctx: &mut DriverCtx<'_>,
+        masonry_ctx: &mut impl DriverHost,
         message_result: MessageResult<()>,
     ) {
         let Some(window) = self.windows.get_mut(&window_id) else {
@@ -316,33 +359,10 @@ where
         };
     }
 
-    fn keep_running(&self) -> bool {
-        self.callbacks
-            .keep_running
-            .as_ref()
-            .is_none_or(|callback| callback(&self.state))
-    }
-
-    fn state_changed(&mut self, ctx: &mut DriverCtx<'_>) {
-        self.run_logic(ctx);
-
-        if !self.keep_running() {
-            // TODO: we should probably call teardown for all windows before exiting => introduce AppDriver::on_exit
-            ctx.exit();
-        }
-    }
-}
-
-impl<State, Logic, WindowIter> AppDriver for XilemApp<State, Logic>
-where
-    State: 'static,
-    Logic: FnMut(&mut State) -> WindowIter,
-    WindowIter: Iterator<Item = WindowView<State>>,
-{
-    fn on_action(
+    pub(crate) fn dispatch_action(
         &mut self,
         window_id: WindowId,
-        masonry_ctx: &mut DriverCtx<'_>,
+        masonry_ctx: &mut impl DriverHost,
         widget_id: WidgetId,
         action: ErasedAction,
     ) {
@@ -368,33 +388,88 @@ where
         self.handle_message_result(window_id, masonry_ctx, message_result);
     }
 
-    fn on_wake_up(&mut self, masonry_ctx: &mut DriverCtx<'_>) {
+    pub(crate) fn wake_up(&mut self, ctx: &mut impl DriverHost) {
         // Every message has its own wake up. Leave those sent from now on for
         // later, or a busy sender could keep the event loop from drawing.
         for _ in 0..self.rcv_async_action.len() {
-            let Ok(AsyncAction(window_id, id_path, message)) = self.rcv_async_action.try_recv()
-            else {
-                break;
-            };
-
-            if self.windows.get_mut(&window_id).is_none() {
-                tracing::warn!(
-                    window_id = window_id.trace(),
-                    "called on_async_action for unknown window"
-                );
-                continue;
-            };
-
-            // Dispatch this message using the path it contains.
-            let id_path = Vec::from(&*id_path);
-            let message = message.into();
-
-            let message_result = self.dispatch_message(window_id, masonry_ctx, id_path, message);
-            self.handle_message_result(window_id, masonry_ctx, message_result);
-            if !self.keep_running() {
+            if !self.dispatch_async_action(ctx) || !self.keep_running() {
                 break;
             }
         }
+    }
+
+    /// Dispatch the oldest message sent from outside the widget tree, if any.
+    pub(crate) fn dispatch_async_action(&mut self, masonry_ctx: &mut impl DriverHost) -> bool {
+        let Ok(AsyncAction(window_id, id_path, message)) = self.rcv_async_action.try_recv() else {
+            return false;
+        };
+        if self.windows.get_mut(&window_id).is_none() {
+            tracing::warn!(
+                window_id = window_id.trace(),
+                "called on_async_action for unknown window"
+            );
+            return true;
+        };
+
+        // Dispatch this message using the path it contains.
+        let id_path = Vec::from(&*id_path);
+        let message = message.into();
+
+        let message_result = self.dispatch_message(window_id, masonry_ctx, id_path, message);
+        self.handle_message_result(window_id, masonry_ctx, message_result);
+        true
+    }
+
+    pub(crate) fn request_close(&mut self, window_id: WindowId, ctx: &mut impl DriverHost) {
+        let view = &self.windows[&window_id].view;
+        let should_exit = view.exit_on_close;
+        view.on_close(&mut self.state);
+        self.state_changed(ctx);
+
+        if should_exit {
+            ctx.exit();
+        }
+    }
+
+    fn keep_running(&self) -> bool {
+        self.callbacks
+            .keep_running
+            .as_ref()
+            .is_none_or(|callback| callback(&self.state))
+    }
+
+    pub(crate) fn state_changed(&mut self, ctx: &mut impl DriverHost) {
+        self.run_logic(ctx);
+
+        if !self.keep_running() {
+            // TODO: we should probably call teardown for all windows before exiting => introduce AppDriver::on_exit
+            ctx.exit();
+        }
+    }
+}
+
+impl<State, Logic, WindowIter> AppDriver for XilemApp<State, Logic>
+where
+    State: 'static,
+    Logic: FnMut(&mut State) -> WindowIter,
+    WindowIter: Iterator<Item = WindowView<State>>,
+{
+    fn on_action(
+        &mut self,
+        window_id: WindowId,
+        ctx: &mut DriverCtx<'_>,
+        widget_id: WidgetId,
+        action: ErasedAction,
+    ) {
+        self.dispatch_action(window_id, ctx, widget_id, action);
+    }
+
+    fn on_wake_up(&mut self, ctx: &mut DriverCtx<'_>) {
+        self.wake_up(ctx);
+    }
+
+    fn on_close_window_requested(&mut self, window_id: WindowId, ctx: &mut DriverCtx<'_>) {
+        self.request_close(window_id, ctx);
     }
 
     fn on_first_windows_created(&mut self, window_ids: Vec<WindowId>, ctx: &mut DriverCtx<'_>) {
@@ -407,17 +482,6 @@ where
     fn on_wgpu_ready(&mut self, wgpu: &WgpuContext<'_>) {
         if let Some(callback) = &mut self.callbacks.on_wgpu_ready {
             callback(wgpu);
-        }
-    }
-
-    fn on_close_window_requested(&mut self, window_id: WindowId, ctx: &mut DriverCtx<'_>) {
-        let view = &self.windows.get(&window_id).unwrap().view;
-        let should_exit = view.exit_on_close;
-        view.on_close(&mut self.state);
-        self.state_changed(ctx);
-
-        if should_exit {
-            ctx.exit();
         }
     }
 }

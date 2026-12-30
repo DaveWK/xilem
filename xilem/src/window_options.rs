@@ -21,7 +21,7 @@ pub struct WindowOptions<State> {
 /// These are attributes the user cannot change, so we can make them reactive.
 #[derive(Clone, Debug)]
 pub(crate) struct ReactiveWindowAttrs {
-    title: String,
+    pub(crate) title: String,
     resizable: bool,
     enabled_buttons: WindowButtons,
     cursor: Cursor,

@@ -156,6 +156,7 @@ That is a simplifying assumption for most Rust code, but this is mismatched with
 The following crate [feature flags](https://doc.rust-lang.org/cargo/reference/features.html#dependency-features) are available:
 
 * `default`: Enables the default features of [Masonry][masonry] and [Masonry Winit][masonry_winit].
+* `testing` enables the headless `testing::AppHarness` for multi-window applications.
 
 [accesskit_docs]: masonry::accesskit
 [Parley]: masonry::parley

@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use masonry::app::RenderRoot;
 use masonry::core::DefaultProperties;
 use masonry::peniko::Color;
 use masonry::theme::BACKGROUND_COLOR;
@@ -130,25 +131,9 @@ impl<State> View<State, (), ViewCtx> for WindowView<State> {
         window: Mut<'_, Self::Element>,
         app_state: &mut State,
     ) {
-        self.options.rebuild(&prev.options, window.handle());
-        if self.base_color != prev.base_color
-            && let Some(base_color) = self.base_color
-        {
-            *window.base_color() = base_color;
-            window.handle().request_redraw();
-        }
-
-        if let Some(props) = &self.default_properties
-            && prev
-                .default_properties
-                .as_ref()
-                .is_none_or(|p| !Arc::ptr_eq(p, props))
-        {
-            window.render_root().set_default_properties(props.clone());
-        }
-
-        self.masonry_root.rebuild(
-            &prev.masonry_root,
+        self.update_window(prev, window);
+        self.rebuild_root(
+            prev,
             root_widget_view_state,
             ctx,
             window.render_root(),
@@ -182,6 +167,43 @@ impl<State> WindowView<State>
 where
     State: 'static,
 {
+    pub(crate) fn update_window(&self, prev: &Self, window: &mut Window) {
+        self.options.rebuild(&prev.options, window.handle());
+        if self.base_color != prev.base_color
+            && let Some(base_color) = self.base_color
+        {
+            *window.base_color() = base_color;
+            // An opacity change alone may leave the widget tree untouched.
+            window.handle().request_redraw();
+        }
+    }
+
+    pub(crate) fn rebuild_root(
+        &self,
+        prev: &Self,
+        root_widget_view_state: &mut WindowViewState,
+        ctx: &mut ViewCtx,
+        root: &mut RenderRoot,
+        app_state: &mut State,
+    ) {
+        if let Some(props) = &self.default_properties
+            && prev
+                .default_properties
+                .as_ref()
+                .is_none_or(|p| !Arc::ptr_eq(p, props))
+        {
+            root.set_default_properties(props.clone());
+        }
+
+        self.masonry_root.rebuild(
+            &prev.masonry_root,
+            root_widget_view_state,
+            ctx,
+            root,
+            app_state,
+        );
+    }
+
     pub(crate) fn on_close(&self, state: &mut State) {
         if let Some(on_close) = &self.options.callbacks.on_close {
             on_close(state);
