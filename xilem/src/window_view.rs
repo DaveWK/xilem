@@ -135,6 +135,7 @@ impl<State> View<State, (), ViewCtx> for WindowView<State> {
             && let Some(base_color) = self.base_color
         {
             *window.base_color() = base_color;
+            window.handle().request_redraw();
         }
 
         if let Some(props) = &self.default_properties
