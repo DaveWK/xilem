@@ -5,18 +5,39 @@ use std::sync::Arc;
 
 use masonry::app::RenderRoot;
 use masonry::core::DefaultProperties;
+use masonry::kurbo::Rect;
 use masonry::peniko::Color;
 use masonry::theme::BACKGROUND_COLOR;
 use masonry::util::debug_panic;
 use masonry_winit::{NewWindow, Window, WindowCommand, WindowId};
+use winit::event::WindowEvent;
 
 use crate::core::{MessageCtx, Mut, View, ViewElement, ViewMarker};
 use crate::{AnyWidgetView, InitialRootWidget, MasonryRoot, ViewCtx, WidgetView, WindowOptions};
+
+/// How a [`WindowView::on_native_input`] callback affects widget dispatch and app logic.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InputDisposition {
+    /// Preserve ordinary widget input, including paste shortcuts.
+    #[default]
+    Pass,
+    /// Skip widget input without rebuilding.
+    Consume,
+    /// Rerun app logic before ordinary widget input.
+    Rebuild,
+    /// Rerun app logic and suppress widget input.
+    RebuildAndConsume,
+}
+
+type InputHandler<State> = dyn Fn(&mut State, WindowId, &WindowEvent, f64) -> InputDisposition;
+type ImeCursorArea<State> = dyn Fn(&State) -> Option<Rect>;
 
 /// A view representing a window.
 pub struct WindowView<State: 'static> {
     pub(crate) id: WindowId,
     pub(crate) options: WindowOptions<State>,
+    pub(crate) native_input: Option<Box<InputHandler<State>>>,
+    pub(crate) ime_cursor_area: Option<Box<ImeCursorArea<State>>>,
     commands: Vec<WindowCommand>,
     pub(crate) masonry_root: MasonryRoot<State>,
     /// The base color of the window.
@@ -43,6 +64,8 @@ pub fn window<V: WidgetView<State>, State: 'static>(
     WindowView {
         id,
         options: WindowOptions::new(title),
+        native_input: None,
+        ime_cursor_area: None,
         commands: Vec::new(),
         masonry_root: MasonryRoot::new(root_view),
         base_color: None,
@@ -52,6 +75,46 @@ pub fn window<V: WidgetView<State>, State: 'static>(
 }
 
 impl<State> WindowView<State> {
+    /// Intercept this window's original Winit input before widget dispatch.
+    ///
+    /// The callback receives app state, the stable window id, a borrowed event
+    /// and the window scale factor. It sees key releases, repeats, synthetic
+    /// keys, modifiers, IME, focus and pointer events. Lifecycle events always
+    /// go through Masonry. Request a rebuild when changing visible state or
+    /// creating or closing windows. A closed window receives no further input.
+    ///
+    /// ```
+    /// use xilem::{InputDisposition, WindowId, views::label, window, winit::event::WindowEvent};
+    /// let view = window(WindowId::next(), "Example", label("Editor"))
+    ///     .on_native_input(|focused: &mut bool, _id, event, _scale| match event {
+    ///         WindowEvent::Focused(active) => {
+    ///             *focused = *active;
+    ///             InputDisposition::Rebuild
+    ///         }
+    ///         _ => InputDisposition::Pass,
+    ///     });
+    /// ```
+    pub fn on_native_input(
+        mut self,
+        callback: impl Fn(&mut State, WindowId, &WindowEvent, f64) -> InputDisposition + 'static,
+    ) -> Self {
+        self.native_input = Some(Box::new(callback));
+        self
+    }
+
+    /// Provide the caret rectangle for an application-managed input method.
+    ///
+    /// Return logical window coordinates. The callback can query the latest
+    /// layout, including after async updates. A focused window with a caret
+    /// enables IME, while `None` leaves IME management to the widgets.
+    pub fn with_ime_cursor_area(
+        mut self,
+        callback: impl Fn(&State) -> Option<Rect> + 'static,
+    ) -> Self {
+        self.ime_cursor_area = Some(Box::new(callback));
+        self
+    }
+
     // TODO - Use normal builder functions instead of this builder-callback
     // weirdness
     /// Modify window options in-place.

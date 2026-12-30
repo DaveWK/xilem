@@ -382,23 +382,129 @@ fn local_rebuild_does_not_rerun_application_logic() {
 }
 
 #[test]
-fn window_commands_are_issued_once() {
-    use xilem::WindowCommand;
+fn native_input_reconciles_commands_and_shares_the_widget_clipboard() {
+    use xilem::masonry::core::Handled;
+    use xilem::winit::event::{Ime, WindowEvent};
+    use xilem::{Clipboard, ClipboardKind, InputDisposition, WindowCommand};
+
+    struct Model {
+        clipboard: Option<Clipboard>,
+        commands: Vec<WindowCommand>,
+    }
 
     let id = WindowId::next();
-    let mut app = AppHarness::new(
-        vec![WindowCommand::SetMaximized(true)],
-        move |commands: &mut Vec<WindowCommand>| {
-            let label = xilem::views::label("Test");
-            std::iter::once(window(id, "Test", label).with_commands(commands.drain(..)))
+    let mut app = AppHarness::with_params(
+        Model {
+            clipboard: None,
+            commands: vec![WindowCommand::SetMaximized(true)],
+        },
+        move |state| {
+            std::iter::once(
+                window(id, "input", xilem::views::label("input"))
+                    .with_commands(state.commands.drain(..))
+                    .on_native_input(|state: &mut Model, _, event, _| {
+                        if let WindowEvent::Ime(Ime::Commit(text)) = event {
+                            let clipboard = state.clipboard.as_ref().unwrap();
+                            clipboard
+                                .write(ClipboardKind::Regular, text.clone())
+                                .unwrap();
+                            clipboard
+                                .write(ClipboardKind::Primary, "selection".into())
+                                .unwrap();
+                            state.commands.push(WindowCommand::Focus);
+                            InputDisposition::RebuildAndConsume
+                        } else {
+                            InputDisposition::Pass
+                        }
+                    }),
+            )
+        },
+        |params| {
+            params.with_on_clipboard_ready(|state, clipboard| state.clipboard = Some(clipboard))
         },
     );
     assert_eq!(
         app.take_window_commands(),
         [(id, WindowCommand::SetMaximized(true))]
     );
-    app.edit_state(|commands| commands.push(WindowCommand::Focus));
+    let commit = WindowEvent::Ime(Ime::Commit("sample".into()));
+    assert_eq!(app.native_input(id, &commit, 1.25), Handled::Yes);
     assert_eq!(app.take_window_commands(), [(id, WindowCommand::Focus)]);
+    assert_eq!(app.window(id, |w| w.clipboard_contents()), "sample");
+    assert_eq!(
+        app.state()
+            .clipboard
+            .as_ref()
+            .unwrap()
+            .read(ClipboardKind::Primary)
+            .unwrap(),
+        "selection"
+    );
     app.edit_state(|_| ());
     assert!(app.take_window_commands().is_empty());
+}
+
+#[test]
+fn native_focus_changes_precede_widgets_and_survive_closing_a_window() {
+    use xilem::InputDisposition;
+    use xilem::views::label;
+    use xilem::winit::event::WindowEvent as NativeEvent;
+
+    let mut state = Editor::new();
+    let main = state.main;
+    let preview = WindowId::next();
+    state.preview = Some(preview);
+    let mut app = AppHarness::new(state, move |app| {
+        [Some(main), app.preview]
+            .into_iter()
+            .flatten()
+            .map(move |id| {
+                window(id, "Test", label("Test")).on_native_input(
+                    move |app: &mut Editor, target, event, scale| {
+                        assert_eq!(id, target);
+                        assert_eq!(scale, 1.);
+                        match event {
+                            NativeEvent::Focused(false) if id == main => {
+                                app.draft.push('a');
+                                InputDisposition::Pass
+                            }
+                            NativeEvent::Focused(true) if id == preview => {
+                                app.draft.push('b');
+                                InputDisposition::Consume
+                            }
+                            NativeEvent::Focused(false) if id == preview => {
+                                app.draft.push('c');
+                                app.preview = None;
+                                InputDisposition::Rebuild
+                            }
+                            NativeEvent::Focused(true) if id == main => {
+                                app.draft.push('d');
+                                InputDisposition::Pass
+                            }
+                            _ => panic!("unexpected event {event:?}"),
+                        }
+                    },
+                )
+            })
+    });
+    app.focus_window(Some(preview));
+    app.focus_window(Some(preview));
+    assert_eq!(app.state().draft, "ab");
+    for id in [main, preview] {
+        app.window(id, |w| {
+            assert!(
+                !w.root_widget().ctx().is_window_focused(),
+                "widget gained focus"
+            );
+        });
+    }
+    app.focus_window(Some(main));
+    assert_eq!(app.state().draft, "abcd");
+    assert_eq!(app.window_ids().collect::<Vec<_>>(), [main]);
+    app.window(main, |w| {
+        assert!(
+            w.root_widget().ctx().is_window_focused(),
+            "missing main focus"
+        );
+    });
 }

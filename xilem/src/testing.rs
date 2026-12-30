@@ -37,15 +37,19 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use masonry::app::RenderRoot;
-use masonry::core::{TextEvent, Widget};
+use masonry::core::{Handled, TextEvent, Widget};
 use masonry::testing::{TestHarness, TestHarnessParams};
 use masonry::theme::default_property_set;
 use masonry_winit::NewWindow;
 use tokio::runtime::Builder;
 use tokio::sync::Notify;
+use winit::event::WindowEvent;
 
 use crate::xilem_app::DriverHost;
-use crate::{WindowId, WindowView, XilemApp, XilemAppParams};
+use crate::{
+    Clipboard, ClipboardError, ClipboardKind, ClipboardProvider, InMemoryClipboard, WindowId,
+    WindowView, XilemApp, XilemAppParams,
+};
 
 /// A synchronous host for a Xilem app and its simulated windows.
 ///
@@ -77,8 +81,9 @@ where
     /// Like [`Self::new`], with the parameters used by the real app.
     ///
     /// Share a function that installs hooks such as
-    /// [`XilemAppParams::with_keep_running`] between the app and its tests.
-    /// Other parameters are ignored, except for the default base color.
+    /// [`XilemAppParams::with_keep_running`] and
+    /// [`XilemAppParams::with_on_clipboard_ready`] between the app and its
+    /// tests. Other parameters are ignored, except for the default base color.
     pub fn with_params(
         state: State,
         logic: Logic,
@@ -105,6 +110,10 @@ where
             host.create_window(window);
         }
         driver.initial_commands(|id, command| host.command(id, command));
+        driver.clipboard_ready(Clipboard::new(TestClipboard {
+            regular: host.clipboard.clone(),
+            selections: InMemoryClipboard::default(),
+        }));
         let mut app = Self { driver, host, idle };
         app.pump();
         app
@@ -128,6 +137,25 @@ where
     /// Whether the app has asked to exit.
     pub fn exited(&self) -> bool {
         self.host.exited
+    }
+
+    /// Send input through the application's [native hook](WindowView::on_native_input).
+    ///
+    /// Returns whether the app consumed the event. This only exercises the
+    /// native hook and reconciliation. Use [`Self::window`] for widget input.
+    pub fn native_input(
+        &mut self,
+        id: WindowId,
+        event: &WindowEvent,
+        scale_factor: f64,
+    ) -> Handled {
+        let runtime = self.driver.runtime.clone();
+        let _entered = runtime.enter();
+        let handled = self
+            .driver
+            .dispatch_native_input(id, &mut self.host, event, scale_factor);
+        self.pump();
+        handled
     }
 
     /// Drain the native window commands issued by the app, in dispatch order.
@@ -166,6 +194,8 @@ where
     ///
     /// The first window starts focused. Subsequent windows do not steal focus.
     /// Closing a focused window leaves the remaining windows unfocused.
+    /// Each change goes to the native input hook first. Consuming it keeps
+    /// the event from widgets without changing which window owns native focus.
     /// To focus a widget in a window use [`TestHarness::focus_on`].
     ///
     /// # Panics
@@ -182,14 +212,34 @@ where
         if self.host.focused == target {
             return;
         }
+        let runtime = self.driver.runtime.clone();
+        let _entered = runtime.enter();
         if let Some(id) = self.host.focused.take() {
-            self.host.set_focus(id, false);
+            self.dispatch_focus(id, false);
         }
-        if let Some(id) = target {
+        // Losing focus can cause the application to close either window.
+        if let Some(id) = target
+            && self.window_ids().any(|key| key == id)
+        {
             self.host.focused = Some(id);
-            self.host.set_focus(id, true);
+            self.dispatch_focus(id, true);
         }
         self.pump();
+    }
+
+    fn dispatch_focus(&mut self, id: WindowId, focused: bool) {
+        let scale = self.host.window(id).render_root().scale_factor();
+        let handled = self.driver.dispatch_native_input(
+            id,
+            &mut self.host,
+            &WindowEvent::Focused(focused),
+            scale,
+        );
+        if !handled.is_handled() && self.window_ids().any(|key| key == id) {
+            self.host
+                .window(id)
+                .process_text_event(TextEvent::WindowFocusChange(focused));
+        }
     }
 
     /// Simulates a close request. The application decides which windows to keep.
@@ -260,6 +310,32 @@ where
     }
 }
 
+// Share the widget harness's regular clipboard with the application. The
+// primary selection is independent, even across focus and window changes.
+struct TestClipboard {
+    regular: Rc<RefCell<String>>,
+    selections: InMemoryClipboard,
+}
+
+impl ClipboardProvider for TestClipboard {
+    fn read(&mut self, kind: ClipboardKind) -> Result<String, ClipboardError> {
+        match kind {
+            ClipboardKind::Regular => Ok(self.regular.borrow().clone()),
+            ClipboardKind::Primary => self.selections.read(kind),
+        }
+    }
+
+    fn write(&mut self, kind: ClipboardKind, text: String) -> Result<(), ClipboardError> {
+        match kind {
+            ClipboardKind::Regular => {
+                self.regular.replace(text);
+                Ok(())
+            }
+            ClipboardKind::Primary => self.selections.write(kind, text),
+        }
+    }
+}
+
 #[derive(Default)]
 struct TestHost {
     focused: Option<WindowId>,
@@ -278,11 +354,6 @@ impl TestHost {
             .find(|(key, _)| *key == id)
             .unwrap_or_else(|| panic!("no open window with id {id:?}"))
             .1
-    }
-
-    fn set_focus(&mut self, id: WindowId, focused: bool) {
-        self.window(id)
-            .process_text_event(TextEvent::WindowFocusChange(focused));
     }
 }
 

@@ -8,15 +8,17 @@ use std::sync::Arc;
 use imaging_vello::VelloRenderer;
 use imaging_wgpu::{TextureRenderer, TextureViewTarget};
 use masonry::app::RenderRoot;
-use masonry::core::{ErasedAction, WidgetId};
+use masonry::core::{ErasedAction, Handled, WidgetId};
+use masonry::kurbo::Rect;
 use masonry::peniko::Color;
 use masonry::theme::default_property_set;
 use masonry_winit::{
-    AppDriver, DriverCtx, EventLoopBuilder, MasonryAppParams, NewWindow, WakeUpEvent, WgpuContext,
-    WindowCommand, WindowId,
+    AppDriver, Clipboard, DriverCtx, EventLoopBuilder, MasonryAppParams, NewWindow, WakeUpEvent,
+    WgpuContext, WindowCommand, WindowId,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use winit::error::EventLoopError;
+use winit::event::WindowEvent;
 use winit::event_loop::{EventLoopClosed, EventLoopProxy};
 
 use crate::core::{
@@ -24,7 +26,7 @@ use crate::core::{
 };
 use crate::proxy::{ProxyFn, WindowProxy};
 use crate::window_view::{WindowView, WindowViewState};
-use crate::{ViewCtx, XilemAppParams};
+use crate::{InputDisposition, ViewCtx, XilemAppParams};
 
 // Keep window-system operations separate from view reconciliation and message
 // routing. A headless host needs only a RenderRoot for each live window.
@@ -93,6 +95,7 @@ pub struct XilemApp<State: 'static, Logic> {
 pub(crate) struct Callbacks<State> {
     // Invoked once on startup, after windows creation.
     pub(crate) on_start: Option<Box<StartCallback>>,
+    pub(crate) on_clipboard_ready: Option<Box<ClipboardCallback<State>>>,
     pub(crate) on_wgpu_ready: Option<Box<dyn FnMut(&WgpuContext<'_>)>>,
     pub(crate) keep_running: Option<Box<dyn Fn(&State) -> bool>>,
 }
@@ -101,6 +104,7 @@ impl<State> Default for Callbacks<State> {
     fn default() -> Self {
         Self {
             on_start: None,
+            on_clipboard_ready: None,
             on_wgpu_ready: None,
             keep_running: None,
         }
@@ -124,6 +128,7 @@ pub(crate) struct AsyncAction(
 );
 
 pub(crate) type StartCallback = dyn FnOnce(Vec<WindowId>, &mut DriverCtx<'_>);
+pub(crate) type ClipboardCallback<State> = dyn FnOnce(&mut State, Clipboard);
 
 impl<State, Logic, WindowIter> XilemApp<State, Logic>
 where
@@ -430,11 +435,48 @@ where
         true
     }
 
+    pub(crate) fn dispatch_native_input(
+        &mut self,
+        window_id: WindowId,
+        ctx: &mut impl DriverHost,
+        event: &WindowEvent,
+        scale_factor: f64,
+    ) -> Handled {
+        let Some(callback) = self
+            .windows
+            .get(&window_id)
+            .and_then(|w| w.view.native_input.as_ref())
+        else {
+            return Handled::No;
+        };
+        let result = callback(&mut self.state, window_id, event, scale_factor);
+        if matches!(
+            result,
+            InputDisposition::Rebuild | InputDisposition::RebuildAndConsume
+        ) {
+            self.run_logic(ctx);
+        }
+        if !self.keep_running() {
+            ctx.exit();
+        }
+        matches!(
+            result,
+            InputDisposition::Consume | InputDisposition::RebuildAndConsume
+        )
+        .into()
+    }
+
     pub(crate) fn initial_commands(&mut self, mut send: impl FnMut(WindowId, WindowCommand)) {
         for (&id, window) in &mut self.windows {
             for command in window.view.take_commands() {
                 send(id, command);
             }
+        }
+    }
+
+    pub(crate) fn clipboard_ready(&mut self, clipboard: Clipboard) {
+        if let Some(callback) = self.callbacks.on_clipboard_ready.take() {
+            callback(&mut self.state, clipboard);
         }
     }
 
@@ -490,6 +532,26 @@ where
         self.request_close(window_id, ctx);
     }
 
+    fn on_native_input(
+        &mut self,
+        window_id: WindowId,
+        ctx: &mut DriverCtx<'_>,
+        event: &WindowEvent,
+        scale_factor: f64,
+    ) -> Handled {
+        self.dispatch_native_input(window_id, ctx, event, scale_factor)
+    }
+
+    fn ime_cursor_area(&self, window_id: WindowId) -> Option<Rect> {
+        let callback = self
+            .windows
+            .get(&window_id)?
+            .view
+            .ime_cursor_area
+            .as_ref()?;
+        callback(&self.state)
+    }
+
     fn on_first_windows_created(&mut self, window_ids: Vec<WindowId>, ctx: &mut DriverCtx<'_>) {
         // Initial views were built before their native windows existed.
         self.initial_commands(|id, command| ctx.window(id).command(command));
@@ -498,6 +560,7 @@ where
         if let Some(cb) = self.callbacks.on_start.take() {
             cb(window_ids, ctx);
         }
+        self.clipboard_ready(ctx.clipboard());
     }
 
     fn on_wgpu_ready(&mut self, wgpu: &WgpuContext<'_>) {

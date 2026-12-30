@@ -7,8 +7,12 @@ use std::sync::Arc;
 use masonry::core::DefaultProperties;
 use masonry::peniko::{Blob, Color};
 use masonry::theme::BACKGROUND_COLOR;
-use masonry_winit::{DriverCtx, MasonryAppParams, WgpuContext, WindowId};
+use masonry_winit::{
+    Clipboard, ClipboardError, ClipboardProvider, DriverCtx, MasonryAppParams, WgpuContext,
+    WindowId,
+};
 use tokio::runtime::Runtime as TokioRuntime;
+use winit::event_loop::OwnedDisplayHandle;
 
 use crate::window_options::WindowCallbacks;
 use crate::xilem_app::Callbacks;
@@ -154,6 +158,52 @@ where
         f: impl FnOnce(MasonryAppParams) -> MasonryAppParams,
     ) -> Self {
         self.masonry_params = f(self.masonry_params);
+        self
+    }
+
+    /// Provide a text clipboard shared by app state and all widget trees.
+    ///
+    /// The factory receives an owned handle to the event loop's display.
+    /// A second handle keeps it alive through provider shutdown. Initialization
+    /// failure leaves the app running and is reported by clipboard operations.
+    /// The factory runs before [`Self::with_on_start`]. After that callback,
+    /// [`Self::with_on_clipboard_ready`] receives the installed handle.
+    ///
+    /// On Unix desktops the default system provider uses X11. Install a
+    /// provider here for native Wayland access to the event loop's display.
+    ///
+    /// ```
+    /// use xilem::{InMemoryClipboard, WindowOptions, XilemAppParams, views::label};
+    /// let params = XilemAppParams::new((), |_| label("Hello"), WindowOptions::new("Example"))
+    ///     .with_clipboard_factory(|_display| Ok(Box::new(InMemoryClipboard::default())));
+    /// ```
+    pub fn with_clipboard_factory(
+        self,
+        factory: impl FnOnce(OwnedDisplayHandle) -> Result<Box<dyn ClipboardProvider>, ClipboardError>
+        + 'static,
+    ) -> Self {
+        self.with_masonry_params(|params| params.with_clipboard_factory(factory))
+    }
+
+    /// Receive the same clipboard used by widgets after initial window creation.
+    ///
+    /// Store the handle to use it in callbacks, including async message handlers
+    /// on the event loop thread. Factory errors are returned on access.
+    ///
+    /// ```
+    /// use xilem::{Clipboard, WindowOptions, XilemAppParams, views::label};
+    ///
+    /// struct App { clipboard: Option<Clipboard> }
+    ///
+    /// let app = App { clipboard: None };
+    /// let params = XilemAppParams::new(app, |_| label("Hello"), WindowOptions::new("Example"))
+    ///     .with_on_clipboard_ready(|app: &mut App, clipboard| app.clipboard = Some(clipboard));
+    /// ```
+    pub fn with_on_clipboard_ready(
+        mut self,
+        callback: impl FnOnce(&mut State, Clipboard) + 'static,
+    ) -> Self {
+        self.callbacks.on_clipboard_ready = Some(Box::new(callback));
         self
     }
 
