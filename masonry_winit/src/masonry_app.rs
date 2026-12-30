@@ -30,7 +30,7 @@ use crate::native_input::{ImeRequest, is_input};
 use crate::render_error::{Failure, Frame, RenderStage as Stage};
 use crate::vello_util::{BlitTarget, DeviceHandle, RenderContext, RenderSurface};
 use crate::window::{NewWindow, Window, WindowCommand, WindowId};
-use crate::winit_types::WakeUpEvent;
+use crate::winit_types::{Recovery, RecoveryEvent, WakeUpEvent};
 use crate::{
     AppDriver, Clipboard, ClipboardError, ClipboardKind, ClipboardProvider, DriverCtx, EventLoop,
     EventLoopProxy, MasonryUserEvent, RenderError, WgpuContext, WgpuLimits,
@@ -38,6 +38,8 @@ use crate::{
 };
 
 pub(crate) type DynRenderer = Box<dyn TextureRenderer<TextureTarget = TextureViewTarget>>;
+
+mod lifecycle;
 
 /// The state of the Masonry application.
 ///
@@ -51,6 +53,7 @@ pub struct MasonryApp {
 
 type ClipboardFactory =
     Box<dyn FnOnce(OwnedDisplayHandle) -> Result<Box<dyn ClipboardProvider>, ClipboardError>>;
+type FallbackCallback = Box<dyn FnOnce(&RenderError)>;
 
 // TODO - Move default_properties to this struct.
 // TODO - Move new_windows to this struct.
@@ -68,10 +71,84 @@ pub struct MasonryAppParams {
     /// Memory allocation strategy of the WGPU device.
     pub memory_hints: wgpu::MemoryHints,
 
+    /// How to choose between WGPU and software presentation.
+    pub renderer_policy: RendererPolicy,
+
     /// The alpha encoding written by the texture renderer.
     pub renderer_alpha_type: ImageAlphaType,
 
     clipboard_factory: Option<ClipboardFactory>,
+    on_cpu_fallback: Option<FallbackCallback>,
+}
+
+/// Chooses a renderer for all native windows in a [`MasonryApp`].
+///
+/// Enabling the `cpu` Cargo feature makes software presentation available.
+/// Applications still use their original texture renderer unless they explicitly
+/// choose another policy or run with `MASONRY_FORCE_CPU=1` for diagnostics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RendererPolicy {
+    /// Use the configured WGPU texture renderer, including software adapters.
+    #[default]
+    Gpu,
+    /// Try the configured texture renderer, including software WGPU adapters.
+    /// Permanently switch all windows to CPU if setup or surface recovery fails.
+    /// Requires the `cpu` feature on a native platform.
+    GpuOrCpu,
+    /// Use only a compatible integrated or discrete GPU. If none is available,
+    /// start on CPU. Otherwise use the same recovery as [`Self::GpuOrCpu`].
+    /// Requires the `cpu` feature on a native platform.
+    HardwareOrCpu,
+    /// Never initialize WGPU, and present opaque windows drawn by Vello CPU.
+    /// Requires the `cpu` feature on a native platform.
+    Cpu,
+}
+
+impl RendererPolicy {
+    fn recover(self) -> bool {
+        matches!(self, Self::GpuOrCpu | Self::HardwareOrCpu)
+    }
+
+    fn can_start(self, size: PhysicalSize<u32>) -> bool {
+        !self.recover() || drawable(size)
+    }
+
+    /// Whether this build can follow the policy.
+    ///
+    /// All policies other than [`Self::Gpu`] require the `cpu` feature on a
+    /// native platform.
+    pub fn is_supported(self) -> bool {
+        self == Self::Gpu || cfg!(all(feature = "cpu", not(target_arch = "wasm32")))
+    }
+
+    fn effective(self, force_cpu: Option<&std::ffi::OsStr>) -> Self {
+        if Self::Cpu.is_supported() && force_cpu == Some(std::ffi::OsStr::new("1")) {
+            Self::Cpu
+        } else {
+            self
+        }
+    }
+}
+
+enum Backend<G = GpuBackend> {
+    Pending,
+    Gpu(Box<G>),
+    #[cfg(all(feature = "cpu", not(target_arch = "wasm32")))]
+    Cpu(Box<crate::cpu::CpuBackend>),
+}
+
+impl Backend {
+    fn remove_surface(&mut self, id: HandleId) {
+        match self {
+            Self::Pending => {}
+            Self::Gpu(gpu) => {
+                gpu.surfaces.remove(&id);
+            }
+            #[cfg(all(feature = "cpu", not(target_arch = "wasm32")))]
+            Self::Cpu(cpu) => cpu.remove_surface(id),
+        }
+    }
 }
 
 pub(crate) struct GpuBackend {
@@ -83,6 +160,31 @@ pub(crate) struct GpuBackend {
     resized_window: Option<HandleId>,
 }
 
+fn request_cpu_frame(proxy: &EventLoopProxy, window: &Window) {
+    // On Wayland, a failed present after pre_present_notify can leave Winit
+    // waiting for a frame callback that was never committed. Give the software
+    // surface one chance to commit, even if RedrawRequested never arrives.
+    let _ = proxy.send_event(Recovery::FirstCpuFrame(window.id, window.handle.id()).into());
+}
+
+fn notify_fallback(
+    proxy: Option<&EventLoopProxy>,
+    callback: &mut Option<FallbackCallback>,
+    windows: &HashMap<HandleId, Window>,
+    error: &RenderError,
+) {
+    if let Some(callback) = callback.take() {
+        callback(error);
+    }
+    // Suspend forbids surface use. Resume will issue both wakeups.
+    if let Some(proxy) = proxy {
+        for window in windows.values() {
+            window.handle.request_redraw();
+            request_cpu_frame(proxy, window);
+        }
+    }
+}
+
 pub(crate) struct MasonryAppInner {
     init_params: MasonryAppParams,
 
@@ -91,8 +193,9 @@ pub(crate) struct MasonryAppInner {
     /// See [`ApplicationHandler::suspended()`] for details.
     is_suspended: bool,
     display: OwnedDisplayHandle,
-    gpu: Option<GpuBackend>,
+    backend: Backend,
     renderer_factory: fn(DeviceHandle) -> Result<DynRenderer, Failure>,
+    on_cpu_fallback: Option<FallbackCallback>,
     // TODO: Winit doesn't seem to let us create these proxies from within the loop
     // The reasons for this are unclear
     event_loop_proxy: EventLoopProxy,
@@ -181,7 +284,7 @@ impl MasonryApp {
     /// - `new_windows`: the initial list of windows.
     /// - `default_properties`: the default properties for all the widgets of the app.
     pub fn new<Renderer, Driver>(
-        params: MasonryAppParams,
+        mut params: MasonryAppParams,
         event_loop_proxy: EventLoopProxy,
         display: OwnedDisplayHandle,
         new_windows: Vec<NewWindow>,
@@ -192,18 +295,26 @@ impl MasonryApp {
         Renderer: TextureRenderer<TextureTarget = TextureViewTarget> + 'static,
         Driver: AppDriver + 'static,
     {
+        assert!(
+            params.renderer_policy.is_supported(),
+            "{:?} requires the `cpu` feature on a native platform",
+            params.renderer_policy
+        );
+
         let (signal_sender, signal_receiver) = mpsc::channel::<(WindowId, RenderRootSignal)>();
 
+        let on_cpu_fallback = params.on_cpu_fallback.take();
         let inner = MasonryAppInner {
             init_params: params,
             is_suspended: true,
             display,
-            gpu: None,
+            backend: Backend::Pending,
             renderer_factory: |handle| {
                 let renderer = Renderer::create(handle.adapter, handle.device, handle.queue)
                     .map_err(|e| Stage::Renderer.failed(e))?;
                 Ok(Box::new(renderer))
             },
+            on_cpu_fallback,
             event_loop_proxy,
             #[cfg(feature = "tracy")]
             frame: None,
@@ -254,20 +365,32 @@ impl MasonryAppParams {
 
     /// The memory allocation strategy of the WGPU device.
     ///
-    /// The hint applies to all windows sharing the device and does not impose
-    /// a hard memory limit. The default is [`wgpu::MemoryHints::default`].
+    /// The hint applies to all windows sharing the device. It has no effect
+    /// on the CPU renderer and does not impose a hard memory limit.
+    /// The default is [`wgpu::MemoryHints::default`].
     pub fn with_memory_hints(mut self, hints: wgpu::MemoryHints) -> Self {
         self.memory_hints = hints;
         self
     }
 
-    /// Specify the alpha encoding written by the texture renderer.
+    /// Select the renderer for all windows.
+    ///
+    /// # Panics
+    ///
+    /// [`MasonryApp::new`] panics if this build doesn't support the policy.
+    /// See [`RendererPolicy::is_supported`].
+    pub fn with_renderer_policy(mut self, policy: RendererPolicy) -> Self {
+        self.renderer_policy = policy;
+        self
+    }
+
+    /// Specify the alpha encoding written by the GPU texture renderer.
     ///
     /// The default is [`ImageAlphaType::Alpha`] (straight RGBA), as written
     /// by classic Vello. Renderers writing premultiplied RGBA should select
     /// [`ImageAlphaType::AlphaPremultiplied`] to avoid multiplying RGB twice.
     /// This describes the shared renderer, independent of each window's
-    /// transparency request.
+    /// transparency request. Software presentation is unaffected.
     ///
     /// ```
     /// use masonry::peniko::ImageAlphaType;
@@ -297,6 +420,17 @@ impl MasonryAppParams {
         self.clipboard_factory = Some(Box::new(factory));
         self
     }
+
+    /// Register a one-shot notification for an automatic switch to CPU.
+    ///
+    /// The callback runs synchronously after Masonry releases the GPU backend
+    /// and before the first CPU paint. It can retire resources created in
+    /// [`AppDriver::on_wgpu_ready`]. It also runs for startup failures, but
+    /// never for an explicit CPU selection.
+    pub fn with_on_cpu_fallback(mut self, callback: impl FnOnce(&RenderError) + 'static) -> Self {
+        self.on_cpu_fallback = Some(Box::new(callback));
+        self
+    }
 }
 
 impl Debug for MasonryAppParams {
@@ -306,6 +440,7 @@ impl Debug for MasonryAppParams {
             .field("requested_features", &self.requested_features)
             .field("requested_limits", &self.requested_limits)
             .field("memory_hints", &self.memory_hints)
+            .field("renderer_policy", &self.renderer_policy)
             .field("renderer_alpha_type", &self.renderer_alpha_type)
             .finish_non_exhaustive()
     }
@@ -318,8 +453,10 @@ impl Default for MasonryAppParams {
             requested_features: Features::empty(),
             requested_limits: WgpuLimits::Default,
             memory_hints: wgpu::MemoryHints::default(),
+            renderer_policy: RendererPolicy::default(),
             renderer_alpha_type: ImageAlphaType::Alpha,
             clipboard_factory: None,
+            on_cpu_fallback: None,
         }
     }
 }
@@ -351,6 +488,10 @@ impl ApplicationHandler<MasonryUserEvent> for MasonryApp {
         // own first frame below, independently of these redraws.
         for window in self.inner.windows.values() {
             window.handle.request_redraw();
+            #[cfg(all(feature = "cpu", not(target_arch = "wasm32")))]
+            if matches!(self.inner.backend, Backend::Cpu(_)) {
+                request_cpu_frame(&self.inner.event_loop_proxy, window);
+            }
         }
 
         // Create new windows.
@@ -392,8 +533,11 @@ impl ApplicationHandler<MasonryUserEvent> for MasonryApp {
 
         // All surfaces needs to be cleared when suspended.
         // They will be recreated when resumed.
-        if let Some(gpu) = &mut self.inner.gpu {
-            gpu.surfaces.clear();
+        match &mut self.inner.backend {
+            Backend::Pending => {}
+            Backend::Gpu(gpu) => gpu.surfaces.clear(),
+            #[cfg(all(feature = "cpu", not(target_arch = "wasm32")))]
+            Backend::Cpu(cpu) => cpu.suspend(),
         }
     }
 
@@ -415,10 +559,11 @@ impl ApplicationHandler<MasonryUserEvent> for MasonryApp {
         };
 
         #[cfg(target_os = "macos")]
-        if let Some(gpu) = &mut self.inner.gpu
+        if let Backend::Gpu(gpu) = &mut self.inner.backend
             && let Err((id, failure)) = gpu.handle_resize_event(handle_id, &event)
         {
-            panic!("{}", failure.at(self.inner.windows[&id].id));
+            self.inner
+                .gpu_failed(failure.at(self.inner.windows[&id].id));
         }
 
         let Some(window) = self.inner.windows.get_mut(&handle_id) else {
@@ -488,7 +633,9 @@ impl ApplicationHandler<MasonryUserEvent> for MasonryApp {
                     .render_root
                     .handle_window_event(WindowEvent::Resize(size));
                 if !drawable(size) {
-                    self.inner.remove_surface(handle_id);
+                    self.inner.backend.remove_surface(handle_id);
+                } else {
+                    self.inner.init_renderer(&mut *self.app_driver);
                 }
             }
             _ => (),
@@ -541,6 +688,12 @@ impl ApplicationHandler<MasonryUserEvent> for MasonryApp {
                 }
                 self.app_driver
                     .on_wake_up(&mut DriverCtx::new(&mut self.inner, event_loop));
+            }
+            // Recovery must run even during suspension.
+            MasonryUserEvent::Recovery(RecoveryEvent(event)) => {
+                if !self.inner.recover(event) {
+                    return;
+                }
             }
         }
 
@@ -608,15 +761,15 @@ impl MasonryApp {
 
     /// Sets how frames are presented to the user.
     ///
-    /// This affects what users commonly know as "VSync". Ignored while
-    /// the window has no surface.
+    /// This affects what users commonly know as "VSync". Ignored in CPU mode
+    /// and while the window has no surface.
     ///
     /// # Panics
     ///
     /// If the window doesn't exist.
     pub fn set_present_mode(&mut self, window_id: WindowId, present_mode: wgpu::PresentMode) {
         let handle_id = self.inner.get_handle_id(window_id);
-        let Some(gpu) = &mut self.inner.gpu else {
+        let Backend::Gpu(gpu) = &mut self.inner.backend else {
             return;
         };
         let Some(surface) = gpu.surfaces.get_mut(&handle_id) else {
@@ -626,7 +779,7 @@ impl MasonryApp {
             .render_cx
             .set_present_mode(&gpu.device, surface, present_mode)
         {
-            panic!("{}", failure.at(window_id));
+            self.inner.gpu_failed(failure.at(window_id));
         }
     }
 
@@ -650,26 +803,76 @@ impl MasonryApp {
 impl MasonryAppInner {
     // --- MARK: LIFECYCLE
     fn init_renderer(&mut self, app_driver: &mut dyn AppDriver) {
-        if self.gpu.is_some() {
+        if !matches!(self.backend, Backend::Pending) {
             return;
         }
-        let Some(window) = self.windows.values().next() else {
+        let policy = self
+            .init_params
+            .renderer_policy
+            .effective(std::env::var_os("MASONRY_FORCE_CPU").as_deref());
+        // With recovery enabled, a device isn't ready until a real surface has
+        // been configured. A zero-sized first window must wait for a resize.
+        let Some(window) = self
+            .windows
+            .values()
+            .find(|window| policy.can_start(window.render_root.size()))
+        else {
             return;
         };
-        let gpu = GpuBackend::new(
-            self.display.clone(),
-            &self.init_params,
-            window,
-            self.renderer_factory,
-            app_driver,
+        self.backend.start(
+            policy,
+            window.id,
+            || {
+                GpuBackend::new(
+                    self.display.clone(),
+                    &self.init_params,
+                    policy,
+                    window,
+                    self.renderer_factory,
+                    app_driver,
+                )
+            },
+            |error| {
+                notify_fallback(
+                    Some(&self.event_loop_proxy),
+                    &mut self.on_cpu_fallback,
+                    &self.windows,
+                    error,
+                );
+            },
         );
-        self.gpu = Some(gpu.unwrap_or_else(|e| panic!("WGPU setup failed: {}", e.at(window.id))));
     }
 
-    fn remove_surface(&mut self, id: HandleId) {
-        if let Some(gpu) = &mut self.gpu {
-            gpu.surfaces.remove(&id);
+    fn gpu_failed(&mut self, error: RenderError) {
+        self.backend
+            .recover(self.init_params.renderer_policy, error, |error| {
+                notify_fallback(
+                    (!self.is_suspended).then_some(&self.event_loop_proxy),
+                    &mut self.on_cpu_fallback,
+                    &self.windows,
+                    error,
+                );
+            });
+    }
+
+    /// Handle a private wakeup. Returns whether a frame was drawn.
+    fn recover(&mut self, event: Recovery) -> bool {
+        match event {
+            Recovery::FirstCpuFrame(window_id, handle) => {
+                if self.is_suspended || self.window_id_to_handle_id.get(&window_id) != Some(&handle)
+                {
+                    return false;
+                }
+                #[cfg(all(feature = "cpu", not(target_arch = "wasm32")))]
+                if let Backend::Cpu(cpu) = &self.backend
+                    && !cpu.has_surface(handle)
+                {
+                    self.redraw_window(handle);
+                    return true;
+                }
+            }
         }
+        false
     }
 
     pub(crate) fn create_window(&mut self, event_loop: &ActiveEventLoop, new_window: NewWindow) {
@@ -752,7 +955,7 @@ impl MasonryAppInner {
             .window_id_to_handle_id
             .remove(&window_id)
             .unwrap_or_else(|| panic!("could not find window for id {window_id:?}"));
-        self.remove_surface(window_id);
+        self.backend.remove_surface(window_id);
         self.need_first_frame.retain(|id| *id != window_id);
         let window = self.windows.remove(&window_id).unwrap();
 
@@ -935,7 +1138,7 @@ impl MasonryAppInner {
         let size = window.render_root.size();
         if !drawable(size) {
             // Surface can't have a dimension of zero, remove the stale surface to save memory.
-            self.remove_surface(handle_id);
+            self.backend.remove_surface(handle_id);
             return Ok(Frame::Skipped);
         }
 
@@ -973,10 +1176,22 @@ impl MasonryAppInner {
         };
 
         let window = &self.windows[&handle_id];
-        let result = match &mut self.gpu {
-            Some(gpu) => gpu.render(window, &mut paint).map_err(|e| e.at(window.id)),
-            None => Ok(Frame::Skipped),
-        };
+        let result = self.backend.present(
+            self.init_params.renderer_policy,
+            window.id,
+            &mut paint,
+            |gpu, source| gpu.render(window, source),
+            #[cfg(all(feature = "cpu", not(target_arch = "wasm32")))]
+            |cpu, source| cpu.render(&self.display, &window.handle, size, source),
+            |error| {
+                notify_fallback(
+                    Some(&self.event_loop_proxy),
+                    &mut self.on_cpu_fallback,
+                    &self.windows,
+                    error,
+                );
+            },
+        );
         #[cfg(feature = "tracy")]
         drop(self.frame.take());
         if let Some(tree_update) = tree_update {
@@ -1014,6 +1229,28 @@ pub(crate) fn drawable(size: PhysicalSize<u32>) -> bool {
     size.width != 0 && size.height != 0
 }
 
+// By default the application sees the device before its renderer is created.
+// A policy that can fall back only publishes a device that is known to work.
+fn finish_setup<R, S>(
+    policy: RendererPolicy,
+    ready: impl FnOnce(),
+    renderer: impl FnOnce() -> Result<R, Failure>,
+    configure: impl FnOnce() -> Result<S, Failure>,
+) -> Result<(R, Option<S>), Failure> {
+    if policy.recover() {
+        let renderer = renderer()?;
+        let surface = configure()?;
+        ready();
+        Ok((renderer, Some(surface)))
+    } else {
+        // The surface was only needed to select an adapter. Release it before
+        // exposing the device to application code.
+        drop(configure);
+        ready();
+        Ok((renderer()?, None))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Repair {
     Resize,
@@ -1048,6 +1285,7 @@ impl GpuBackend {
     fn new(
         display: OwnedDisplayHandle,
         params: &MasonryAppParams,
+        policy: RendererPolicy,
         window: &Window,
         factory: fn(DeviceHandle) -> Result<DynRenderer, Failure>,
         app_driver: &mut dyn AppDriver,
@@ -1055,20 +1293,43 @@ impl GpuBackend {
         if wgpu::Instance::enabled_backend_features().is_empty() {
             return Err(Stage::Instance.failed("no WGPU backend compiled for this platform"));
         }
-        let render_cx = RenderContext::new(display, params);
-        let device = pollster::block_on(render_cx.create_device(window.handle.clone()))?;
-        app_driver.on_wgpu_ready(&WgpuContext {
-            instance: &render_cx.instance,
-            adapter: &device.adapter,
-            device: &device.device,
-            queue: &device.queue,
-        });
-        let renderer = factory(device.clone())?;
+        let render_cx = RenderContext::new(display, params, policy.recover());
+        let (device, surface) = pollster::block_on(render_cx.create_device(
+            window.handle.clone(),
+            policy == RendererPolicy::HardwareOrCpu,
+        ))?;
+        let size = window.render_root.size();
+        let (renderer, initial) = finish_setup(
+            policy,
+            || {
+                app_driver.on_wgpu_ready(&WgpuContext {
+                    instance: &render_cx.instance,
+                    adapter: &device.adapter,
+                    device: &device.device,
+                    queue: &device.queue,
+                });
+            },
+            || factory(device.clone()),
+            || {
+                render_cx.create_render_surface(
+                    &device,
+                    surface,
+                    size.width,
+                    size.height,
+                    wgpu::PresentMode::AutoVsync,
+                    window.transparent,
+                )
+            },
+        )?;
+        let mut surfaces = HashMap::new();
+        if let Some(surface) = initial {
+            surfaces.insert(window.handle.id(), surface);
+        }
         Ok(Self {
             render_cx,
             device,
             renderer,
-            surfaces: HashMap::new(),
+            surfaces,
             #[cfg(target_os = "macos")]
             resized_window: None,
         })
@@ -1105,7 +1366,7 @@ impl GpuBackend {
     fn render(
         &mut self,
         window: &Window,
-        source: &mut dyn imaging::RenderSource,
+        source: &mut Option<&mut dyn imaging::RenderSource>,
     ) -> Result<Frame, Failure> {
         let id = window.handle.id();
         let cx = &self.render_cx;
@@ -1186,6 +1447,9 @@ impl GpuBackend {
         let target = &surface.intermediate;
         {
             let _render_span = tracing::info_span!("Rendering Masonry window").entered();
+            let source = source
+                .take()
+                .ok_or_else(|| Stage::Paint.failed("frame source already consumed"))?;
             let view = TextureViewTarget::new(&target.view, size.width, size.height);
             self.renderer
                 .render_source_into_texture(source, view)
@@ -1247,6 +1511,7 @@ impl Debug for MasonryAppInner {
             .field("is_suspended", &self.is_suspended)
             .field("event_loop_proxy", &self.event_loop_proxy)
             .field("window_id_to_handle_id", &self.window_id_to_handle_id)
+            .field("policy", &self.init_params.renderer_policy)
             .field("windows", &self.windows)
             .field("last_anim", &self.last_anim)
             .field("signal_receiver", &self.signal_receiver)
@@ -1294,10 +1559,44 @@ pub fn run_with<
 
 #[cfg(test)]
 mod tests {
-    use super::{Acquisition, Repair, Stage, acquire};
+    use super::{RendererPolicy, Stage, finish_setup};
+    use std::cell::RefCell;
+
+    #[test]
+    fn publication_order_and_failed_setup() {
+        for (policy, failure, expected) in [
+            (RendererPolicy::Gpu, None, "ready renderer "),
+            (RendererPolicy::GpuOrCpu, None, "renderer configure ready "),
+            (RendererPolicy::GpuOrCpu, Some(Stage::Renderer), "renderer "),
+            (
+                RendererPolicy::GpuOrCpu,
+                Some(Stage::Configure),
+                "renderer configure ",
+            ),
+        ] {
+            let calls = RefCell::new(String::new());
+            let step = |name, stage: Stage| {
+                calls.borrow_mut().push_str(name);
+                if failure == Some(stage) {
+                    Err(stage.failed("injected"))
+                } else {
+                    Ok(())
+                }
+            };
+            let result = finish_setup(
+                policy,
+                || calls.borrow_mut().push_str("ready "),
+                || step("renderer ", Stage::Renderer),
+                || step("configure ", Stage::Configure),
+            );
+            assert_eq!(result.err().map(|error| error.stage), failure);
+            assert_eq!(calls.into_inner(), expected);
+        }
+    }
 
     #[test]
     fn acquisition_retries_once_before_paint() {
+        use super::{Acquisition, Repair, acquire};
         for repair in [Repair::Resize, Repair::Recreate] {
             for succeed in [true, false] {
                 let mut calls = Vec::new();
@@ -1325,4 +1624,31 @@ mod tests {
             Stage::Acquire
         );
     }
+
+    #[test]
+    fn only_recovery_waits_for_a_drawable_surface() {
+        for size in [(0, 0), (1, 0), (0, 1)] {
+            assert!(RendererPolicy::Gpu.can_start(size.into()));
+            assert!(RendererPolicy::Cpu.can_start(size.into()));
+            for policy in [RendererPolicy::GpuOrCpu, RendererPolicy::HardwareOrCpu] {
+                assert!(!policy.can_start(size.into()));
+                assert!(policy.can_start((1, 1).into()));
+            }
+        }
+    }
+
+    #[test]
+    fn software_presentation_is_explicit() {
+        let policy = RendererPolicy::default();
+        assert_eq!(policy.effective(None), RendererPolicy::Gpu);
+        assert_eq!(policy.effective(Some("0".as_ref())), RendererPolicy::Gpu);
+        let forced = policy.effective(Some("1".as_ref()));
+        assert_eq!(
+            forced == RendererPolicy::Cpu,
+            RendererPolicy::Cpu.is_supported()
+        );
+    }
 }
+
+#[cfg(all(test, feature = "cpu", feature = "imaging_vello", target_os = "linux"))]
+mod x11_tests;

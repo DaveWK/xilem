@@ -281,6 +281,7 @@ impl NewWindow {
     /// For translucency, also request [`WindowAttributes::with_transparent`]
     /// at creation. A GPU surface can expose straight or premultiplied alpha,
     /// or inherit native compositing. Support depends on the platform.
+    /// Software presentation always composites over opaque black.
     pub fn with_base_color(mut self, base_color: Color) -> Self {
         self.base_color = base_color;
         self

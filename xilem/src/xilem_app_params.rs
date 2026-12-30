@@ -146,12 +146,20 @@ where
 
     /// Change how Masonry creates its renderer and native resources.
     ///
-    /// ```
-    /// use masonry_winit::WgpuLimits;
-    /// use xilem::{WindowOptions, XilemAppParams, views::label};
+    /// With the `cpu` feature on native platforms, a program can request a
+    /// physical GPU with automatic fallback to opaque software windows.
+    /// The default policy keeps the original WGPU renderer.
+    ///
+    /// ```no_run
+    /// use xilem::{RendererPolicy, WindowOptions, XilemApp, XilemAppParams, views::label};
     ///
     /// let params = XilemAppParams::new((), |_| label("Hello"), WindowOptions::new("Example"))
-    ///     .with_masonry_params(|params| params.with_wgpu_limits(WgpuLimits::Adapter));
+    ///     .with_masonry_params(|params| {
+    ///         params
+    ///             .with_renderer_policy(RendererPolicy::HardwareOrCpu)
+    ///             .with_on_cpu_fallback(|error| eprintln!("{error}"))
+    ///     });
+    /// XilemApp::run(params, xilem::EventLoop::with_user_event()).unwrap();
     /// ```
     pub fn with_masonry_params(
         mut self,
@@ -208,6 +216,10 @@ where
     }
 
     /// Register a callback for each device made available by Masonry.
+    ///
+    /// Software presentation skips this callback. To retire device resources on
+    /// fallback, register a handler with [`MasonryAppParams::with_on_cpu_fallback`]
+    /// in [`Self::with_masonry_params`].
     pub fn with_on_wgpu_ready(mut self, callback: impl FnMut(&WgpuContext<'_>) + 'static) -> Self {
         self.callbacks.on_wgpu_ready = Some(Box::new(callback));
         self

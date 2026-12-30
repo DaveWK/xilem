@@ -3,6 +3,8 @@
 
 use winit::window::WindowId as HandleId;
 
+use crate::WindowId;
+
 /// The type of the event loop used by Masonry.
 ///
 /// This *will* be changed to allow custom event types, but is implemented this way for expedience
@@ -21,6 +23,18 @@ pub type EventLoopProxy = winit::event_loop::EventLoopProxy<MasonryUserEvent>;
 #[derive(Debug)]
 pub struct WakeUpEvent;
 
+/// A private request to recover from a graphics failure.
+///
+/// See [`MasonryUserEvent::Recovery`].
+#[derive(Debug)]
+pub struct RecoveryEvent(pub(crate) Recovery);
+
+#[derive(Debug)]
+pub(crate) enum Recovery {
+    /// Draw the first software frame, even without a native redraw request.
+    FirstCpuFrame(WindowId, HandleId),
+}
+
 /// The custom event type that we inject into winit's [`EventLoop`](winit::event_loop::EventLoop).
 ///
 /// This represents the types that can be emitted during the event loop, but aren't emitted
@@ -35,6 +49,11 @@ pub enum MasonryUserEvent {
     ///
     /// Higher-level GUI frameworks may send these to winit from background threads to wake up the event loop.
     WakeUp(WakeUpEvent),
+    /// Masonry has to recover from a graphics failure.
+    ///
+    /// Forward these to [`MasonryApp`](crate::MasonryApp) even after a window
+    /// closes.
+    Recovery(RecoveryEvent),
 }
 
 impl From<accesskit_winit::Event> for MasonryUserEvent {
@@ -46,5 +65,11 @@ impl From<accesskit_winit::Event> for MasonryUserEvent {
 impl From<WakeUpEvent> for MasonryUserEvent {
     fn from(event: WakeUpEvent) -> Self {
         Self::WakeUp(event)
+    }
+}
+
+impl From<Recovery> for MasonryUserEvent {
+    fn from(event: Recovery) -> Self {
+        Self::Recovery(RecoveryEvent(event))
     }
 }

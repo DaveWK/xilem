@@ -115,6 +115,7 @@
 //!
 //! * `default`: Enables the default features of [Masonry][masonry] and [Masonry Winit][masonry_winit].
 //! * `testing` enables the headless `testing::AppHarness` for multi-window applications.
+//! * `cpu` makes native software rendering available. Select `RendererPolicy::HardwareOrCpu`, `GpuOrCpu`, or `Cpu` in `XilemAppParams::with_masonry_params` to opt in.
 //!
 //! [accesskit_docs]: masonry::accesskit
 //! [Parley]: masonry::parley
@@ -159,7 +160,8 @@ pub use winit;
 
 pub use masonry_winit::{
     Clipboard, ClipboardError, ClipboardKind, ClipboardProvider, EventLoop, EventLoopBuilder,
-    InMemoryClipboard, MasonryAppParams, WgpuContext, WindowCommand, WindowId,
+    InMemoryClipboard, MasonryAppParams, RenderError, RenderStage, RendererPolicy, WgpuContext,
+    WindowCommand, WindowId,
 };
 pub use xilem_core as core;
 pub use xilem_masonry::style;

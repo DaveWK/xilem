@@ -171,8 +171,8 @@ impl<State> WindowOptions<State> {
     /// Request a transparent window at creation. Defaults to `false`.
     ///
     /// Also set a translucent [base color](crate::WindowView::with_base_color).
-    /// Presentation depends on the native compositor and the alpha modes
-    /// supported by this window's surface.
+    /// GPU presentation depends on the native compositor and the alpha modes
+    /// supported by this window's surface. CPU presentation is always opaque.
     /// Changing this option on a running window is unsupported.
     pub fn with_transparent(mut self, transparent: bool) -> Self {
         self.initial.transparent = transparent;

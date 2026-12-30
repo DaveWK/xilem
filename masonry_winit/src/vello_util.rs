@@ -25,6 +25,8 @@ use crate::render_error::{Failure, RenderStage as Stage};
 pub(crate) struct RenderContext {
     pub(crate) instance: Instance,
     options: DeviceOptions,
+    /// Report adapter errors, instead of panicking like WGPU's helper.
+    recover: bool,
 }
 
 #[derive(Debug, Default)]
@@ -67,7 +69,11 @@ pub(crate) struct RenderSurface {
 
 impl RenderContext {
     /// Creates a render context for windows on the given `display`.
-    pub(crate) fn new(display: OwnedDisplayHandle, params: &MasonryAppParams) -> Self {
+    pub(crate) fn new(
+        display: OwnedDisplayHandle,
+        params: &MasonryAppParams,
+        recover: bool,
+    ) -> Self {
         let backends = wgpu::Backends::from_env().unwrap_or_default();
         let flags = wgpu::InstanceFlags::from_build_config().with_env();
         let backend_options = wgpu::BackendOptions::from_env_or_default();
@@ -82,6 +88,7 @@ impl RenderContext {
         Self {
             instance,
             options: params.into(),
+            recover,
         }
     }
 }
@@ -169,10 +176,27 @@ impl RenderContext {
         present_mode: PresentMode,
         transparent: bool,
     ) -> Result<RenderSurface, Failure> {
-        let surface = self
-            .instance
-            .create_surface(window.into())
-            .map_err(|e| Stage::Surface.failed(e))?;
+        self.create_render_surface(
+            device_handle,
+            self.instance
+                .create_surface(window.into())
+                .map_err(|e| Stage::Surface.failed(e))?,
+            width,
+            height,
+            present_mode,
+            transparent,
+        )
+    }
+
+    pub(crate) fn create_render_surface(
+        &self,
+        device_handle: &DeviceHandle,
+        surface: Surface<'static>,
+        width: u32,
+        height: u32,
+        present_mode: PresentMode,
+        transparent: bool,
+    ) -> Result<RenderSurface, Failure> {
         let capabilities = surface.get_capabilities(&device_handle.adapter);
 
         let alpha_mode = self
@@ -234,6 +258,7 @@ impl RenderContext {
         width: u32,
         height: u32,
     ) -> Result<(), Failure> {
+        // A failed reconfiguration discards the entire GPU backend.
         surface.config.width = width;
         surface.config.height = height;
         self.configure_surface(&device_handle.device, &surface.surface, &surface.config)?;
@@ -285,21 +310,82 @@ impl RenderContext {
         self.configure_surface(&device_handle.device, &surface.surface, &surface.config)
     }
 
-    /// Creates a compatible device handle.
+    /// Keep the surface used to choose the adapter for the first window.
     pub(crate) async fn create_device(
         &self,
         window: impl Into<wgpu::SurfaceTarget<'static>>,
-    ) -> Result<DeviceHandle, Failure> {
+        hardware_only: bool,
+    ) -> Result<(DeviceHandle, Surface<'static>), Failure> {
         let surface = self
             .instance
             .create_surface(window.into())
             .map_err(|e| Stage::Surface.failed(e))?;
         let compatible_surface = Some(&surface);
 
-        let adapter =
+        // wgpu's environment helper panics when a named adapter isn't available.
+        let adapter = if hardware_only {
+            // Don't rely on request_adapter returning hardware first. In
+            // particular, a software ICD may precede a usable physical GPU.
+            let name = std::env::var("WGPU_ADAPTER_NAME")
+                .ok()
+                .map(|s| s.to_lowercase());
+            let adapters = self
+                .instance
+                .enumerate_adapters(wgpu::Backends::all())
+                .await;
+            choose_hardware(
+                adapters,
+                wgpu::PowerPreference::from_env().unwrap_or_default(),
+                |adapter| {
+                    let info = adapter.get_info();
+                    if name
+                        .as_ref()
+                        .is_some_and(|name| !info.name.to_lowercase().contains(name))
+                        || !adapter.is_surface_supported(&surface)
+                        || surface_format(&surface.get_capabilities(adapter).formats).is_err()
+                    {
+                        return None;
+                    }
+                    Some(info.device_type)
+                },
+            )
+            .ok_or_else(|| {
+                Stage::Adapter.failed(match name {
+                    Some(name) => format!("no compatible physical GPU matching {name:?}"),
+                    None => "no compatible integrated or discrete GPU".to_owned(),
+                })
+            })?
+        } else if !self.recover {
             wgpu::util::initialize_adapter_from_env_or_default(&self.instance, compatible_surface)
                 .await
-                .map_err(|e| Stage::Adapter.failed(e))?;
+                .map_err(|e| Stage::Adapter.failed(e))?
+        } else if let Ok(name) = std::env::var("WGPU_ADAPTER_NAME") {
+            let needle = name.to_lowercase();
+            self.instance
+                .enumerate_adapters(wgpu::Backends::all())
+                .await
+                .into_iter()
+                .find(|adapter| {
+                    adapter.is_surface_supported(&surface)
+                        && adapter.get_info().name.to_lowercase().contains(&needle)
+                })
+                .ok_or_else(|| {
+                    Stage::Adapter.failed(format!("no compatible adapter matching {name:?}"))
+                })?
+        } else {
+            self.instance
+                .request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::from_env().unwrap_or_default(),
+                    compatible_surface,
+                    ..Default::default()
+                })
+                .await
+                .map_err(|e| Stage::Adapter.failed(e))?
+        };
+        if self.recover {
+            let info = adapter.get_info();
+            tracing::info!(name = %info.name, device_type = ?info.device_type, backend = ?info.backend, "Selected WGPU adapter");
+        }
         let descriptor = self
             .options
             .descriptor(adapter.features(), || adapter.limits());
@@ -308,11 +394,12 @@ impl RenderContext {
             .await
             .map_err(|e| Stage::Device.failed(e))?;
 
-        Ok(DeviceHandle {
+        let device_handle = DeviceHandle {
             adapter,
             device,
             queue,
-        })
+        };
+        Ok((device_handle, surface))
     }
 }
 
@@ -344,6 +431,28 @@ fn create_targets(
     let target_view = target_texture.create_view(&wgpu::TextureViewDescriptor::default());
     let binding = blitter.bind(device, &target_view);
     (target_view, binding)
+}
+
+// Preserve enumeration order among equally preferred physical devices.
+// Rejection happens here, before requesting a device or creating a renderer.
+fn choose_hardware<A>(
+    adapters: impl IntoIterator<Item = A>,
+    preference: wgpu::PowerPreference,
+    compatible_type: impl Fn(&A) -> Option<wgpu::DeviceType>,
+) -> Option<A> {
+    use wgpu::{DeviceType, PowerPreference};
+    adapters
+        .into_iter()
+        .filter_map(|adapter| {
+            let deprioritize = match compatible_type(&adapter)? {
+                DeviceType::IntegratedGpu => preference == PowerPreference::HighPerformance,
+                DeviceType::DiscreteGpu => preference == PowerPreference::LowPower,
+                _ => return None,
+            };
+            Some((deprioritize, adapter))
+        })
+        .min_by_key(|(deprioritize, _)| *deprioritize)
+        .map(|(_, adapter)| adapter)
 }
 
 fn validate_size(width: u32, height: u32, limit: u32) -> Result<(), Failure> {
@@ -404,6 +513,26 @@ mod tests {
             options.surface_alpha(true, &[PostMultiplied]).unwrap(),
             PostMultiplied
         );
+    }
+
+    #[test]
+    fn only_request_compatible_physical_devices() {
+        use wgpu::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu, Other, VirtualGpu};
+        use wgpu::PowerPreference::{HighPerformance, LowPower, None as Any};
+        let rejected = [Some(Cpu), None, Some(VirtualGpu), Some(Other)];
+        let select = |items: &[Option<wgpu::DeviceType>], preference| {
+            choose_hardware(items.iter().copied(), preference, |item| *item).flatten()
+        };
+        assert_eq!(select(&[], Any), None);
+        assert_eq!(select(&rejected, Any), None);
+        let mut adapters = rejected.to_vec();
+        adapters.extend([Some(IntegratedGpu), Some(DiscreteGpu)]);
+        assert_eq!(select(&adapters, Any), Some(IntegratedGpu));
+        assert_eq!(select(&adapters, LowPower), Some(IntegratedGpu));
+        assert_eq!(select(&adapters, HighPerformance), Some(DiscreteGpu));
+        adapters.reverse();
+        assert_eq!(select(&adapters, Any), Some(DiscreteGpu));
+        assert_eq!(select(&adapters, LowPower), Some(IntegratedGpu));
     }
 
     #[test]

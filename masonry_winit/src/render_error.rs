@@ -22,12 +22,18 @@ pub enum RenderStage {
     Surface,
     /// Selecting a supported surface format.
     Format,
+    /// Creating a surface blitter.
+    Blitter,
     /// Configuring or reconfiguring the surface.
     Configure,
-    /// Obtaining a surface texture.
+    /// Allocating intermediate textures.
+    Target,
+    /// Obtaining a frame buffer.
     Acquire,
     /// Painting the frame.
     Paint,
+    /// Presenting a GPU or software frame.
+    Present,
     /// Waiting for GPU work to finish.
     Poll,
 }

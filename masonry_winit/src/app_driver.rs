@@ -112,10 +112,21 @@ pub trait AppDriver {
     ) {
     }
 
-    /// Called when Masonry has created its WGPU device.
+    /// Called before renderer creation by default, once the WGPU device exists.
+    ///
+    /// With CPU fallback enabled by policy, this is called after the renderer
+    /// and first drawable surface are ready. Zero-sized windows defer setup.
+    /// Explicit CPU selection and initial setup failures skip this callback.
+    /// Use [`MasonryAppParams::with_on_cpu_fallback`] to retire GPU resources if a
+    /// subsequent operation switches all windows to software presentation.
+    ///
+    /// [`MasonryAppParams::with_on_cpu_fallback`]: crate::MasonryAppParams::with_on_cpu_fallback
     fn on_wgpu_ready(&mut self, _wgpu: &WgpuContext<'_>) {}
 
-    /// A hook called after [`Self::on_wgpu_ready()`], the first time at least one window is opened by Winit.
+    /// A hook called the first time at least one window is opened by Winit.
+    ///
+    /// It runs before the first frame, and after [`Self::on_wgpu_ready()`] unless
+    /// that waits for a drawable window or software presentation skips it.
     fn on_first_windows_created(&mut self, window_ids: Vec<WindowId>, ctx: &mut DriverCtx<'_>) {}
 
     // TODO - Add on_window_created
