@@ -7,8 +7,6 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, mpsc};
 
 use accesskit_winit::Adapter;
-use copypasta::nop_clipboard::NopClipboardContext;
-use copypasta::{ClipboardContext, ClipboardProvider};
 use imaging::peniko::Blob;
 use imaging_wgpu::{TextureRenderer, TextureViewTarget};
 use masonry_core::app::{RenderRoot, RenderRootSignal};
@@ -28,12 +26,14 @@ use winit::event::{
 use winit::event_loop::{ActiveEventLoop, ControlFlow, OwnedDisplayHandle};
 use winit::window::{Window as WindowHandle, WindowId as HandleId};
 
+use crate::clipboard::SystemClipboard;
 use crate::vello_util::{DeviceHandle, RenderContext, RenderSurface};
 use crate::window::{NewWindow, Window, WindowId};
 use crate::winit_types::WakeUpEvent;
 use crate::{
-    AppDriver, DriverCtx, EventLoop, EventLoopProxy, MasonryUserEvent, WgpuContext, WgpuLimits,
-    masonry_resize_direction_to_winit, winit_ime_to_masonry,
+    AppDriver, Clipboard, ClipboardError, ClipboardKind, ClipboardProvider, DriverCtx, EventLoop,
+    EventLoopProxy, MasonryUserEvent, WgpuContext, WgpuLimits, masonry_resize_direction_to_winit,
+    winit_ime_to_masonry,
 };
 
 type DynRenderer = Box<dyn TextureRenderer<TextureTarget = TextureViewTarget>>;
@@ -48,10 +48,12 @@ pub struct MasonryApp {
     app_driver: Box<dyn AppDriver>,
 }
 
+type ClipboardFactory =
+    Box<dyn FnOnce(OwnedDisplayHandle) -> Result<Box<dyn ClipboardProvider>, ClipboardError>>;
+
 // TODO - Move default_properties to this struct.
 // TODO - Move new_windows to this struct.
 /// Parameters for creating a Masonry app.
-#[derive(Debug)]
 pub struct MasonryAppParams {
     /// Fonts which will be registered for every window.
     pub fonts: Vec<Blob<u8>>,
@@ -64,6 +66,8 @@ pub struct MasonryAppParams {
 
     /// Memory allocation strategy of the WGPU device.
     pub memory_hints: wgpu::MemoryHints,
+
+    clipboard_factory: Option<ClipboardFactory>,
 }
 
 pub(crate) struct MasonryAppInner {
@@ -73,6 +77,7 @@ pub(crate) struct MasonryAppInner {
     /// We aren't allowed to have any `Surface`s, and we also don't expect to receive any events.
     /// See [`ApplicationHandler::suspended()`] for details.
     is_suspended: bool,
+    display: OwnedDisplayHandle,
     render_cx: RenderContext,
     device: Option<DeviceHandle>,
     // TODO - Merge with DeviceHandle?
@@ -92,7 +97,7 @@ pub(crate) struct MasonryAppInner {
     #[cfg(target_os = "macos")]
     resized_window: Option<HandleId>,
 
-    clipboard_cx: Box<dyn ClipboardProvider>,
+    pub(crate) clipboard: Clipboard,
 
     // Is `Some` if the most recently displayed frame was an animation frame.
     last_anim: Option<Instant>,
@@ -182,19 +187,9 @@ impl MasonryApp {
         // TODO - Include TextureRender typename in trace.
         tracing::debug!("Selected Masonry Winit render backend");
 
-        let render_cx = RenderContext::new(display, &params);
+        let render_cx = RenderContext::new(display.clone(), &params);
 
         let (signal_sender, signal_receiver) = mpsc::channel::<(WindowId, RenderRootSignal)>();
-
-        let clipboard_cx =
-            ClipboardContext::new().map(|cx| -> Box<dyn ClipboardProvider> { Box::new(cx) });
-        let clipboard_cx = if cfg!(target_os = "linux") {
-            // If we're running on Linux, we might fail to get the clipboard context because
-            // we're using Wayland, so we fall back to NopClipboardContext to be safe.
-            clipboard_cx.unwrap_or_else(|_| Box::new(NopClipboardContext))
-        } else {
-            clipboard_cx.unwrap()
-        };
 
         let renderer_factory = |handle: DeviceHandle| -> DynRenderer {
             Box::new(Renderer::create(handle.adapter, handle.device, handle.queue).unwrap())
@@ -204,6 +199,7 @@ impl MasonryApp {
         let inner = MasonryAppInner {
             init_params: params,
             is_suspended: true,
+            display,
             render_cx,
             device: None,
             renderer: None,
@@ -220,7 +216,7 @@ impl MasonryApp {
             #[cfg(target_os = "macos")]
             resized_window: None,
 
-            clipboard_cx,
+            clipboard: Clipboard::new(SystemClipboard::default()),
 
             signal_sender,
             default_properties: Arc::new(default_properties),
@@ -267,6 +263,34 @@ impl MasonryAppParams {
         self.memory_hints = hints;
         self
     }
+
+    /// Install a clipboard for all windows.
+    ///
+    /// The factory receives the event loop's owned display once the first
+    /// windows exist. On failure, reads and writes return the factory error.
+    ///
+    /// By default, Masonry opens the system clipboard lazily using copypasta.
+    /// On Unix desktops this uses X11 for both regular and primary selections.
+    /// Install a provider here for native Wayland access.
+    pub fn with_clipboard_factory(
+        mut self,
+        factory: impl FnOnce(OwnedDisplayHandle) -> Result<Box<dyn ClipboardProvider>, ClipboardError>
+        + 'static,
+    ) -> Self {
+        self.clipboard_factory = Some(Box::new(factory));
+        self
+    }
+}
+
+impl Debug for MasonryAppParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MasonryAppParams")
+            .field("fonts", &self.fonts)
+            .field("requested_features", &self.requested_features)
+            .field("requested_limits", &self.requested_limits)
+            .field("memory_hints", &self.memory_hints)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for MasonryAppParams {
@@ -276,6 +300,7 @@ impl Default for MasonryAppParams {
             requested_features: Features::empty(),
             requested_limits: WgpuLimits::Default,
             memory_hints: wgpu::MemoryHints::default(),
+            clipboard_factory: None,
         }
     }
 }
@@ -311,6 +336,10 @@ impl ApplicationHandler<MasonryUserEvent> for MasonryApp {
         // Create new windows.
         for new_window in std::mem::take(&mut self.inner.new_windows) {
             self.inner.create_window(event_loop, new_window);
+        }
+
+        if let Some(factory) = self.inner.init_params.clipboard_factory.take() {
+            self.inner.clipboard = Clipboard::connect(self.inner.display.clone(), factory);
         }
 
         // If we have at least one window and we haven't initialized
@@ -420,7 +449,7 @@ impl ApplicationHandler<MasonryUserEvent> for MasonryApp {
                         && action_mod
                         && k.state == KeyState::Down
                     {
-                        match self.inner.clipboard_cx.get_contents() {
+                        match self.inner.clipboard.read(ClipboardKind::Regular) {
                             Ok(text) => {
                                 window
                                     .render_root
@@ -593,6 +622,14 @@ impl MasonryApp {
     /// Suspended apps have no surfaces and receive no events.
     pub fn is_suspended(&self) -> bool {
         self.inner.is_suspended
+    }
+
+    /// Get a shared handle to the provider used for widget copy and paste.
+    ///
+    /// The provider from [`MasonryAppParams::with_clipboard_factory`] replaces
+    /// the default one when the first windows are created.
+    pub fn clipboard(&self) -> Clipboard {
+        self.inner.clipboard.clone()
     }
 
     /// Returns the stable Masonry id and native window for a Winit window event.
@@ -808,7 +845,9 @@ impl MasonryAppInner {
                     handle.set_ime_cursor_area(position, size);
                 }
                 RenderRootSignal::ClipboardStore(text) => {
-                    self.clipboard_cx.set_contents(text).unwrap();
+                    if let Err(error) = self.clipboard.write(ClipboardKind::Regular, text) {
+                        tracing::warn!(?error, "Unable to write clipboard contents");
+                    }
                 }
                 RenderRootSignal::UnhandledTextEvent(text_event) => {
                     app_driver.on_root_text_event(

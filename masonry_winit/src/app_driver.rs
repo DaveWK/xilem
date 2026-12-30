@@ -7,8 +7,8 @@ use masonry_core::app::RenderRoot;
 use masonry_core::core::{ErasedAction, TextEvent, WidgetId};
 use winit::event_loop::ActiveEventLoop;
 
-use crate::MasonryAppInner;
 use crate::window::{NewWindow, Window, WindowId};
+use crate::{Clipboard, MasonryAppInner};
 
 /// Context for the [`AppDriver`] trait.
 #[derive(Debug)]
@@ -101,6 +101,11 @@ pub trait AppDriver {
 }
 
 impl DriverCtx<'_> {
+    /// Get a shared handle to the application's clipboard.
+    pub fn clipboard(&self) -> Clipboard {
+        self.state.clipboard.clone()
+    }
+
     // TODO - Add method to create timer
 
     /// Access the [`RenderRoot`] of the given window.

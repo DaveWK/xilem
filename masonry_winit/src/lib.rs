@@ -80,6 +80,7 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod app_driver;
+mod clipboard;
 mod convert_winit_event;
 mod masonry_app;
 mod vello_util;
@@ -87,6 +88,9 @@ mod window;
 mod winit_types;
 
 pub use crate::app_driver::*;
+pub use crate::clipboard::{
+    Clipboard, ClipboardError, ClipboardKind, ClipboardProvider, InMemoryClipboard,
+};
 pub use crate::masonry_app::*;
 pub use crate::window::*;
 pub use crate::winit_types::*;
