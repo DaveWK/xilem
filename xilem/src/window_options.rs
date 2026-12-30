@@ -29,6 +29,7 @@ pub(crate) struct ReactiveWindowAttrs {
     max_inner_size: Option<Size>,
     window_level: WindowLevel,
     decorations: bool,
+    blur: bool,
     platform_specific: PlatformSpecificReactiveWindowAttrs,
 }
 
@@ -65,6 +66,7 @@ impl<State> WindowOptions<State> {
                 max_inner_size: None,
                 window_level: WindowLevel::default(),
                 decorations: true,
+                blur: false,
                 platform_specific: PlatformSpecificReactiveWindowAttrs::default(),
             },
             initial: InitialAttrs {
@@ -156,14 +158,22 @@ impl<State> WindowOptions<State> {
         self
     }
 
-    /// Sets whether the background of the window should be transparent.
+    /// Request compositor blur behind this window. Defaults to `false`.
     ///
-    /// If this is `true`, writing colors with alpha values different than
-    /// `1.0` will produce a transparent window. On some platforms this
-    /// is more of a hint for the system and you'd still have the alpha
-    /// buffer.
+    /// This can be updated after creation. Support is platform-dependent.
+    /// To see the effect, request [transparency](Self::with_transparent)
+    /// and draw a translucent background.
+    pub fn with_blur(mut self, blur: bool) -> Self {
+        self.reactive.blur = blur;
+        self
+    }
+
+    /// Request a transparent window at creation. Defaults to `false`.
     ///
-    /// The default is `false`.
+    /// Also set a translucent [base color](crate::WindowView::with_base_color).
+    /// Presentation depends on the native compositor and the alpha modes
+    /// supported by this window's surface.
+    /// Changing this option on a running window is unsupported.
     pub fn with_transparent(mut self, transparent: bool) -> Self {
         self.initial.transparent = transparent;
         self
@@ -178,6 +188,7 @@ impl<State> WindowOptions<State> {
             .with_window_level(self.reactive.window_level)
             .with_decorations(self.reactive.decorations)
             .with_transparent(self.initial.transparent)
+            .with_blur(self.reactive.blur)
             .with_window_icon(self.initial.window_icon.clone());
 
         if let Some(min_inner_size) = self.reactive.min_inner_size {
@@ -197,8 +208,11 @@ impl<State> WindowOptions<State> {
             .build(self.reactive.platform_specific.build(attrs))
     }
 
-    pub(crate) fn rebuild(&self, prev: &Self, window: &Window) {
-        self.rebuild_reactive_window_attributes(prev, window);
+    pub(crate) fn rebuild(&self, prev: &Self, window: &mut masonry_winit::Window) {
+        self.rebuild_reactive_window_attributes(prev, window.handle());
+        if self.reactive.blur != prev.reactive.blur {
+            window.command(crate::WindowCommand::SetBlur(self.reactive.blur));
+        }
         self.warn_for_changed_initial_attributes(prev);
     }
 

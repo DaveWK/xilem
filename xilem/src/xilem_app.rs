@@ -13,7 +13,7 @@ use masonry::peniko::Color;
 use masonry::theme::default_property_set;
 use masonry_winit::{
     AppDriver, DriverCtx, EventLoopBuilder, MasonryAppParams, NewWindow, WakeUpEvent, WgpuContext,
-    WindowId,
+    WindowCommand, WindowId,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use winit::error::EventLoopError;
@@ -36,6 +36,7 @@ pub(crate) trait DriverHost {
         view: &WindowView<State>,
         prev: &WindowView<State>,
     ) -> &mut RenderRoot;
+    fn command(&mut self, id: WindowId, command: WindowCommand);
     fn close_window(&mut self, id: WindowId);
     fn exit(&mut self);
 }
@@ -57,6 +58,10 @@ impl DriverHost for DriverCtx<'_> {
         let window = self.window(view.id);
         view.update_window(prev, window);
         window.render_root()
+    }
+
+    fn command(&mut self, id: WindowId, command: WindowCommand) {
+        self.window(id).command(command);
     }
 
     fn close_window(&mut self, id: WindowId) {
@@ -261,7 +266,9 @@ where
                 continue;
             }
 
-            match self.windows.get_mut(&next_view.id) {
+            let id = next_view.id;
+            let commands = next_view.take_commands();
+            match self.windows.get_mut(&id) {
                 Some(Window {
                     order: previous_order,
                     view,
@@ -275,6 +282,9 @@ where
                     *view = next_view;
                 }
                 None => driver_ctx.create_window(self.build_window(order, next_view)),
+            }
+            for command in commands {
+                driver_ctx.command(id, command);
             }
         }
 
@@ -420,6 +430,14 @@ where
         true
     }
 
+    pub(crate) fn initial_commands(&mut self, mut send: impl FnMut(WindowId, WindowCommand)) {
+        for (&id, window) in &mut self.windows {
+            for command in window.view.take_commands() {
+                send(id, command);
+            }
+        }
+    }
+
     pub(crate) fn request_close(&mut self, window_id: WindowId, ctx: &mut impl DriverHost) {
         let view = &self.windows[&window_id].view;
         let should_exit = view.exit_on_close;
@@ -473,6 +491,9 @@ where
     }
 
     fn on_first_windows_created(&mut self, window_ids: Vec<WindowId>, ctx: &mut DriverCtx<'_>) {
+        // Initial views were built before their native windows existed.
+        self.initial_commands(|id, command| ctx.window(id).command(command));
+
         // Calls callback functions after windows creation.
         if let Some(cb) = self.callbacks.on_start.take() {
             cb(window_ids, ctx);

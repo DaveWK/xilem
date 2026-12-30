@@ -380,3 +380,25 @@ fn local_rebuild_does_not_rerun_application_logic() {
     drop(app);
     assert_eq!(builds.get(), 1);
 }
+
+#[test]
+fn window_commands_are_issued_once() {
+    use xilem::WindowCommand;
+
+    let id = WindowId::next();
+    let mut app = AppHarness::new(
+        vec![WindowCommand::SetMaximized(true)],
+        move |commands: &mut Vec<WindowCommand>| {
+            let label = xilem::views::label("Test");
+            std::iter::once(window(id, "Test", label).with_commands(commands.drain(..)))
+        },
+    );
+    assert_eq!(
+        app.take_window_commands(),
+        [(id, WindowCommand::SetMaximized(true))]
+    );
+    app.edit_state(|commands| commands.push(WindowCommand::Focus));
+    assert_eq!(app.take_window_commands(), [(id, WindowCommand::Focus)]);
+    app.edit_state(|_| ());
+    assert!(app.take_window_commands().is_empty());
+}

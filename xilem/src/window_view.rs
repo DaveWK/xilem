@@ -8,7 +8,7 @@ use masonry::core::DefaultProperties;
 use masonry::peniko::Color;
 use masonry::theme::BACKGROUND_COLOR;
 use masonry::util::debug_panic;
-use masonry_winit::{NewWindow, Window, WindowId};
+use masonry_winit::{NewWindow, Window, WindowCommand, WindowId};
 
 use crate::core::{MessageCtx, Mut, View, ViewElement, ViewMarker};
 use crate::{AnyWidgetView, InitialRootWidget, MasonryRoot, ViewCtx, WidgetView, WindowOptions};
@@ -17,6 +17,7 @@ use crate::{AnyWidgetView, InitialRootWidget, MasonryRoot, ViewCtx, WidgetView, 
 pub struct WindowView<State: 'static> {
     pub(crate) id: WindowId,
     pub(crate) options: WindowOptions<State>,
+    commands: Vec<WindowCommand>,
     pub(crate) masonry_root: MasonryRoot<State>,
     /// The base color of the window.
     pub(crate) base_color: Option<Color>,
@@ -42,6 +43,7 @@ pub fn window<V: WidgetView<State>, State: 'static>(
     WindowView {
         id,
         options: WindowOptions::new(title),
+        commands: Vec::new(),
         masonry_root: MasonryRoot::new(root_view),
         base_color: None,
         default_properties: None,
@@ -59,6 +61,39 @@ impl<State> WindowView<State> {
     ) -> Self {
         self.options = f(self.options);
         self
+    }
+
+    /// Append one-shot requests for this window in the order provided.
+    ///
+    /// Each batch runs once when the app logic returns this view, including
+    /// on creation. Drain pending commands from your state so an unrelated
+    /// rebuild does not issue them again. Repeated requests are allowed.
+    /// The platform may ignore requests, e.g. focus or a drag without a press.
+    ///
+    /// ```
+    /// use xilem::{WindowCommand, WindowId, WindowView, views::label, window};
+    ///
+    /// struct State {
+    ///     id: WindowId,
+    ///     pending: Vec<WindowCommand>,
+    /// }
+    ///
+    /// fn app_logic(state: &mut State) -> impl Iterator<Item = WindowView<State>> + use<> {
+    ///     std::iter::once(
+    ///         window(state.id, "Example", label("Hello"))
+    ///             .with_options(|o| o.with_transparent(true).with_blur(true))
+    ///             .with_base_color(xilem::peniko::Color::from_rgba8(22, 26, 30, 200))
+    ///             .with_commands(state.pending.drain(..)),
+    ///     )
+    /// }
+    /// ```
+    pub fn with_commands(mut self, commands: impl IntoIterator<Item = WindowCommand>) -> Self {
+        self.commands.extend(commands);
+        self
+    }
+
+    pub(crate) fn take_commands(&mut self) -> Vec<WindowCommand> {
+        std::mem::take(&mut self.commands)
     }
 
     /// Set base color of the window.
@@ -168,7 +203,7 @@ where
     State: 'static,
 {
     pub(crate) fn update_window(&self, prev: &Self, window: &mut Window) {
-        self.options.rebuild(&prev.options, window.handle());
+        self.options.rebuild(&prev.options, window);
         if self.base_color != prev.base_color
             && let Some(base_color) = self.base_color
         {
@@ -207,6 +242,59 @@ where
     pub(crate) fn on_close(&self, state: &mut State) {
         if let Some(on_close) = &self.options.callbacks.on_close {
             on_close(state);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::WindowCommand::*;
+    use crate::views::label;
+    use winit::window::{ResizeDirection, UserAttentionType};
+
+    #[test]
+    fn commands_are_ordered_one_shots_scoped_to_a_window() {
+        let mut pending = vec![SetVisible(true), SetMinimized(false), Focus];
+        let mut first = window::<_, ()>(WindowId::next(), "First", label("A"))
+            .with_commands(pending.drain(..))
+            .with_commands([RequestUserAttention(None), ToggleFullscreen]);
+        let mut second = window::<_, ()>(WindowId::next(), "Second", label("B")).with_commands([
+            RequestUserAttention(Some(UserAttentionType::Critical)),
+            DragResizeWindow(ResizeDirection::SouthWest),
+        ]);
+
+        assert_eq!(
+            first.take_commands(),
+            [
+                SetVisible(true),
+                SetMinimized(false),
+                Focus,
+                RequestUserAttention(None),
+                ToggleFullscreen
+            ]
+        );
+        assert!(
+            first.take_commands().is_empty(),
+            "commands replayed on resume"
+        );
+        assert_eq!(
+            second.take_commands(),
+            [
+                RequestUserAttention(Some(UserAttentionType::Critical)),
+                DragResizeWindow(ResizeDirection::SouthWest)
+            ]
+        );
+    }
+
+    #[test]
+    fn blur_and_transparency_are_independent() {
+        for (transparent, blur) in [(false, false), (false, true), (true, false), (true, true)] {
+            let attrs = WindowOptions::<()>::new("Effects")
+                .with_transparent(transparent)
+                .with_blur(blur)
+                .build_initial_attrs();
+            assert_eq!((attrs.transparent, attrs.blur), (transparent, blur));
         }
     }
 }

@@ -99,11 +99,12 @@ where
         let _entered = runtime.enter();
         let params = f(XilemAppParams::new_with(state, logic, runtime.clone()));
         // The harness runs until the message queue is empty instead of waiting for wake ups.
-        let (driver, windows, _) = XilemApp::new(params, Arc::new(|| Ok(())));
+        let (mut driver, windows, _) = XilemApp::new(params, Arc::new(|| Ok(())));
         let mut host = TestHost::default();
         for window in windows {
             host.create_window(window);
         }
+        driver.initial_commands(|id, command| host.command(id, command));
         let mut app = Self { driver, host, idle };
         app.pump();
         app
@@ -127,6 +128,12 @@ where
     /// Whether the app has asked to exit.
     pub fn exited(&self) -> bool {
         self.host.exited
+    }
+
+    /// Drain the native window commands issued by the app, in dispatch order.
+    /// The harness records requests without simulating the system window manager.
+    pub fn take_window_commands(&mut self) -> Vec<(WindowId, crate::WindowCommand)> {
+        std::mem::take(&mut self.host.commands)
     }
 
     /// Live window IDs in creation order.
@@ -258,6 +265,7 @@ struct TestHost {
     focused: Option<WindowId>,
     windows: Vec<(WindowId, TestHarness<dyn Widget>)>,
     clipboard: Rc<RefCell<String>>,
+    commands: Vec<(WindowId, crate::WindowCommand)>,
     exited: bool,
 }
 
@@ -320,6 +328,10 @@ impl DriverHost for TestHost {
             window.set_background_color(color);
         }
         window.render_root()
+    }
+
+    fn command(&mut self, id: WindowId, command: crate::WindowCommand) {
+        self.commands.push((id, command));
     }
 
     fn close_window(&mut self, id: WindowId) {

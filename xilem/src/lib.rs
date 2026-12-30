@@ -157,7 +157,9 @@ pub use masonry::ui_events;
 pub use tokio;
 pub use winit;
 
-pub use masonry_winit::{EventLoop, EventLoopBuilder, MasonryAppParams, WgpuContext, WindowId};
+pub use masonry_winit::{
+    EventLoop, EventLoopBuilder, MasonryAppParams, WgpuContext, WindowCommand, WindowId,
+};
 pub use xilem_core as core;
 pub use xilem_masonry::style;
 pub use xilem_masonry::views;
