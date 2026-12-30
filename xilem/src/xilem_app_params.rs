@@ -7,11 +7,11 @@ use std::sync::Arc;
 use masonry::core::DefaultProperties;
 use masonry::peniko::{Blob, Color};
 use masonry::theme::BACKGROUND_COLOR;
-use masonry_winit::{DriverCtx, WindowId};
+use masonry_winit::{DriverCtx, MasonryAppParams, WgpuContext, WindowId};
 use tokio::runtime::Runtime as TokioRuntime;
 
 use crate::window_options::WindowCallbacks;
-use crate::xilem_app::StartCallback;
+use crate::xilem_app::Callbacks;
 use crate::{WidgetView, WindowOptions, WindowView};
 
 /// Parameters for making a Xilem app.
@@ -22,10 +22,8 @@ pub struct XilemAppParams<State, Logic> {
     pub(crate) runtime: Arc<TokioRuntime>,
     pub(crate) default_properties: Option<DefaultProperties>,
     pub(crate) default_base_color: Color,
-    // Font data to include in loading.
-    pub(crate) fonts: Vec<Blob<u8>>,
-    // Callback invoked once on startup, after windows creation.
-    pub(crate) on_start: Option<Box<StartCallback>>,
+    pub(crate) masonry_params: MasonryAppParams,
+    pub(crate) callbacks: Callbacks,
 }
 
 impl<State> XilemAppParams<State, Box<dyn FnMut(&mut State) -> Once<WindowView<State>>>> {
@@ -108,8 +106,8 @@ where
             runtime,
             default_properties: None,
             default_base_color: BACKGROUND_COLOR,
-            fonts: Vec::new(),
-            on_start: None,
+            masonry_params: MasonryAppParams::default(),
+            callbacks: Callbacks::default(),
         }
     }
 
@@ -117,7 +115,7 @@ where
     ///
     /// This is an interim API whilst font lifecycles are determined.
     pub fn with_font(mut self, data: impl Into<Blob<u8>>) -> Self {
-        self.fonts.push(data.into());
+        self.masonry_params.fonts.push(data.into());
         self
     }
 
@@ -138,7 +136,30 @@ where
         mut self,
         callback: impl FnOnce(Vec<WindowId>, &mut DriverCtx<'_>) + 'static,
     ) -> Self {
-        self.on_start = Some(Box::new(callback));
+        self.callbacks.on_start = Some(Box::new(callback));
+        self
+    }
+
+    /// Change how Masonry creates its renderer and native resources.
+    ///
+    /// ```
+    /// use masonry_winit::WgpuLimits;
+    /// use xilem::{WindowOptions, XilemAppParams, views::label};
+    ///
+    /// let params = XilemAppParams::new((), |_| label("Hello"), WindowOptions::new("Example"))
+    ///     .with_masonry_params(|params| params.with_wgpu_limits(WgpuLimits::Adapter));
+    /// ```
+    pub fn with_masonry_params(
+        mut self,
+        f: impl FnOnce(MasonryAppParams) -> MasonryAppParams,
+    ) -> Self {
+        self.masonry_params = f(self.masonry_params);
+        self
+    }
+
+    /// Register a callback for each device made available by Masonry.
+    pub fn with_on_wgpu_ready(mut self, callback: impl FnMut(&WgpuContext<'_>) + 'static) -> Self {
+        self.callbacks.on_wgpu_ready = Some(Box::new(callback));
         self
     }
 }

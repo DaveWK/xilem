@@ -6820,6 +6820,7 @@ dependencies = [
  "anyhow",
  "image",
  "imaging_vello",
+ "imaging_wgpu",
  "masonry",
  "masonry_winit",
  "profiling",

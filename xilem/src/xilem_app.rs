@@ -6,11 +6,13 @@ use std::fmt::Debug;
 use std::sync::Arc;
 
 use imaging_vello::VelloRenderer;
+use imaging_wgpu::{TextureRenderer, TextureViewTarget};
 use masonry::core::{ErasedAction, WidgetId};
 use masonry::peniko::Color;
 use masonry::theme::default_property_set;
 use masonry_winit::{
-    AppDriver, DriverCtx, EventLoopBuilder, MasonryAppParams, NewWindow, WakeUpEvent, WindowId,
+    AppDriver, DriverCtx, EventLoopBuilder, MasonryAppParams, NewWindow, WakeUpEvent, WgpuContext,
+    WindowId,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use winit::error::EventLoopError;
@@ -36,8 +38,15 @@ pub struct XilemApp<State: 'static, Logic> {
     rcv_async_action: UnboundedReceiver<AsyncAction>,
     runtime: Arc<tokio::runtime::Runtime>,
     default_base_color: Color,
-    // Optional callback invoked once on startup, after windows creation.
-    start_callback: Option<Box<StartCallback>>,
+    callbacks: Callbacks,
+}
+
+/// Optional hooks from [`XilemAppParams`].
+#[derive(Default)]
+pub(crate) struct Callbacks {
+    // Invoked once on startup, after windows creation.
+    pub(crate) on_start: Option<Box<StartCallback>>,
+    pub(crate) on_wgpu_ready: Option<Box<dyn FnMut(&WgpuContext<'_>)>>,
 }
 
 struct Window<State: 'static> {
@@ -62,11 +71,32 @@ where
     Logic: FnMut(&mut State) -> WindowIter + 'static,
     WindowIter: Iterator<Item = WindowView<State>>,
 {
-    /// Run app in the given event loop.
+    /// Run app in the given event loop with the default Vello renderer.
     pub fn run(
+        params: XilemAppParams<State, Logic>,
+        event_loop: EventLoopBuilder,
+    ) -> Result<(), EventLoopError> {
+        Self::run_with::<VelloRenderer>(params, event_loop)
+    }
+
+    /// Run app in the given event loop with a custom texture renderer.
+    ///
+    /// Xilem retains ownership of the event loop, including suspend, resume,
+    /// timers and shutdown. The renderer type determines the GPU path only.
+    ///
+    /// ```no_run
+    /// use xilem::{EventLoop, WindowOptions, XilemApp, XilemAppParams, views::label};
+    /// let params = XilemAppParams::new((), |_| label("Hello"), WindowOptions::new("Example"));
+    /// XilemApp::run_with::<imaging_vello::VelloRenderer>(params, EventLoop::with_user_event())?;
+    /// # Ok::<(), xilem::winit::error::EventLoopError>(())
+    /// ```
+    pub fn run_with<Renderer>(
         mut params: XilemAppParams<State, Logic>,
         mut event_loop: EventLoopBuilder,
-    ) -> Result<(), EventLoopError> {
+    ) -> Result<(), EventLoopError>
+    where
+        Renderer: TextureRenderer<TextureTarget = TextureViewTarget> + 'static,
+    {
         let event_loop = event_loop.build()?;
         let proxy = event_loop.create_proxy();
         let default_properties = params
@@ -75,7 +105,7 @@ where
             .unwrap_or_else(default_property_set);
         let (driver, windows, params) = Self::prepare(params, proxy);
 
-        masonry_winit::run_with::<VelloRenderer, _>(
+        masonry_winit::run_with::<Renderer, _>(
             params,
             event_loop,
             windows,
@@ -108,13 +138,12 @@ where
                 rcv_async_action,
                 runtime: params.runtime,
                 default_base_color: params.default_base_color,
-                start_callback: params.on_start,
+                callbacks: params.callbacks,
             };
             let windows: Vec<_> = (driver.logic)(&mut driver.state)
                 .map(|view| driver.build_window(view))
                 .collect();
-            let params = MasonryAppParams::default().with_fonts(params.fonts);
-            (driver, windows, params)
+            (driver, windows, params.masonry_params)
         }
     }
 }
@@ -343,8 +372,14 @@ where
 
     fn on_first_windows_created(&mut self, window_ids: Vec<WindowId>, ctx: &mut DriverCtx<'_>) {
         // Calls callback functions after windows creation.
-        if let Some(cb) = self.start_callback.take() {
+        if let Some(cb) = self.callbacks.on_start.take() {
             cb(window_ids, ctx);
+        }
+    }
+
+    fn on_wgpu_ready(&mut self, wgpu: &WgpuContext<'_>) {
+        if let Some(callback) = &mut self.callbacks.on_wgpu_ready {
+            callback(wgpu);
         }
     }
 
