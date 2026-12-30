@@ -80,12 +80,24 @@
 //!
 //! With either fallback policy, `on_wgpu_ready` waits for a working renderer and a drawable surface.
 //! An initial setup failure skips this callback.
-//! A later surface failure switches every window to CPU.
+//! A surface failure, a scoped WGPU submission or presentation error, or unexpected device loss switches every window to CPU.
 //! Use `MasonryAppParams::with_on_cpu_fallback` to release application GPU resources before the first software frame.
 //! Masonry keeps the software backend across suspend and resume.
 //!
+//! Masonry owns the device-loss callback under both fallback policies.
 //! External event loops must forward all `MasonryUserEvent` values to `MasonryApp::user_event`, even for closed windows.
+//! The callback wakes the event loop, which ignores stale reports and requests fresh frames after recovery.
+//! A frame interrupted by device loss or failed submission is discarded without replaying its paint source.
+//! Masonry ignores the loss callback for explicit device destruction.
+//! A later operation such as surface acquisition can still fail and trigger fallback.
 //! A private user event lets the first CPU frame commit even if a failed Wayland presentation blocks normal redraws.
+//! Windows suspended during recovery get a fresh frame on resume.
+//!
+//! Recovery policies skip the blocking device wait and render offscreen before acquiring a swapchain image.
+//! Masonry explicitly destroys the acquired texture after presentation or discard to release Vulkan semaphore references left behind by WGPU 30 on an invalid device.
+//! This mitigation depends on WGPU's texture cleanup behavior.
+//! Recovery requires WGPU to report the failure and return control to Masonry.
+//! It cannot cover silent presentation failures, driver hangs, or panics inside WGPU or the driver.
 //!
 //! Both backends stream the same paint source.
 //! Software windows composite over opaque black.
@@ -109,6 +121,7 @@ mod clipboard;
 mod convert_winit_event;
 #[cfg(all(feature = "cpu", not(target_arch = "wasm32")))]
 mod cpu;
+mod device_loss;
 mod masonry_app;
 mod native_input;
 mod render_error;

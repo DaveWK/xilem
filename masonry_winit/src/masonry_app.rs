@@ -93,7 +93,8 @@ pub enum RendererPolicy {
     #[default]
     Gpu,
     /// Try the configured texture renderer, including software WGPU adapters.
-    /// Permanently switch all windows to CPU if setup or surface recovery fails.
+    /// Permanently switch all windows to CPU if setup, surface recovery or
+    /// GPU submission fails, or WGPU reports unexpected device loss.
     /// Requires the `cpu` feature on a native platform.
     GpuOrCpu,
     /// Use only a compatible integrated or discrete GPU. If none is available,
@@ -829,6 +830,7 @@ impl MasonryAppInner {
                     policy,
                     window,
                     self.renderer_factory,
+                    &self.event_loop_proxy,
                     app_driver,
                 )
             },
@@ -869,6 +871,17 @@ impl MasonryAppInner {
                 {
                     self.redraw_window(handle);
                     return true;
+                }
+            }
+            // This device is shared. Its original window may have closed
+            // while the wakeup was in flight.
+            Recovery::DeviceLost(window_id, event) => {
+                if let Backend::Gpu(gpu) = &self.backend
+                    && let Some(loss) = &gpu.render_cx.loss
+                    && loss.matches(&event)
+                    && let Err(failure) = loss.check()
+                {
+                    self.gpu_failed(failure.at(window_id));
                 }
             }
         }
@@ -1281,6 +1294,32 @@ fn acquire<T>(
     }
 }
 
+// On an invalid device wgpu-core 30 can reject discard before clearing
+// the acquired texture. Keep a texture handle (never a second SurfaceTexture)
+// until discard or present has run. Texture::destroy then detaches any
+// remaining native image and Vulkan semaphore references before unconfigure.
+// Even present can silently reject an invalid device. On a normal present
+// or discard the native image has already been taken and destroy is a no-op.
+#[derive(Default)]
+pub(crate) struct AcquiredImage(Option<wgpu::Texture>);
+
+impl AcquiredImage {
+    pub(crate) fn track(&mut self, current: &wgpu::CurrentSurfaceTexture) {
+        use wgpu::CurrentSurfaceTexture as Current;
+        if let Current::Success(frame) | Current::Suboptimal(frame) = current {
+            self.0 = Some(frame.texture.clone());
+        }
+    }
+}
+
+impl Drop for AcquiredImage {
+    fn drop(&mut self) {
+        if let Some(texture) = &self.0 {
+            texture.destroy();
+        }
+    }
+}
+
 impl GpuBackend {
     fn new(
         display: OwnedDisplayHandle,
@@ -1288,6 +1327,7 @@ impl GpuBackend {
         policy: RendererPolicy,
         window: &Window,
         factory: fn(DeviceHandle) -> Result<DynRenderer, Failure>,
+        proxy: &EventLoopProxy,
         app_driver: &mut dyn AppDriver,
     ) -> Result<Self, Failure> {
         if wgpu::Instance::enabled_backend_features().is_empty() {
@@ -1298,6 +1338,15 @@ impl GpuBackend {
             window.handle.clone(),
             policy == RendererPolicy::HardwareOrCpu,
         ))?;
+        if let Some(loss) = &render_cx.loss {
+            let proxy = proxy.clone();
+            device
+                .device
+                .set_device_lost_callback(loss.callback(window.id, move |event| {
+                    // Shutdown may have closed the event loop already.
+                    let _ = proxy.send_event(event);
+                }));
+        }
         let size = window.render_root.size();
         let (renderer, initial) = finish_setup(
             policy,
@@ -1309,7 +1358,7 @@ impl GpuBackend {
                     queue: &device.queue,
                 });
             },
-            || factory(device.clone()),
+            || render_cx.checked(&device.device, Stage::Renderer, || factory(device.clone()))?,
             || {
                 render_cx.create_render_surface(
                     &device,
@@ -1373,6 +1422,20 @@ impl GpuBackend {
         let device = &self.device;
         let mut size = window.render_root.size();
         let mut reconfigured = false;
+        let mut cleanup = AcquiredImage::default();
+        let mut rendered = None;
+        let mut paint = |view: &wgpu::TextureView| -> Result<(), Failure> {
+            let texture = view.texture();
+            let target = TextureViewTarget::new(view, texture.width(), texture.height());
+            let source = source
+                .take()
+                .ok_or_else(|| Stage::Paint.failed("frame source already consumed"))?;
+            let _render_span = tracing::info_span!("Rendering Masonry window").entered();
+            cx.checked(&device.device, Stage::Submit, || {
+                self.renderer.render_source_into_texture(source, target)
+            })?
+            .map_err(|e| Stage::Paint.failed(e))
+        };
         let acquired = acquire(|repair| {
             let mut mode = wgpu::PresentMode::AutoVsync;
             if let Some(repair) = repair {
@@ -1416,8 +1479,22 @@ impl GpuBackend {
             if self.resized_window == Some(id) {
                 cx.on_window_resize_state_change(device, surface, true)?;
             }
+            // A bounded repair can replace the surface and its intermediate
+            // texture. Retain a prepainted view rather than replaying the source.
+            if cx.paint_before_acquire() && rendered.is_none() {
+                let view = &surface.intermediate.view;
+                paint(view)?;
+                rendered = Some(view.clone());
+            }
             use wgpu::CurrentSurfaceTexture as Current;
-            Ok(match surface.surface.get_current_texture() {
+            let texture = cx.checked(&device.device, Stage::Acquire, || {
+                let current = surface.surface.get_current_texture();
+                if cx.loss.is_some() {
+                    cleanup.track(&current);
+                }
+                current
+            })?;
+            Ok(match texture {
                 Current::Success(texture) => Acquisition::Ready(texture, false),
                 Current::Suboptimal(texture) => Acquisition::Ready(texture, true),
                 Current::Timeout => {
@@ -1445,18 +1522,14 @@ impl GpuBackend {
         surface.retrying_timeout = false;
         surface.reconfigure = suboptimal;
         let target = &surface.intermediate;
-        {
-            let _render_span = tracing::info_span!("Rendering Masonry window").entered();
-            let source = source
-                .take()
-                .ok_or_else(|| Stage::Paint.failed("frame source already consumed"))?;
-            let view = TextureViewTarget::new(&target.view, size.width, size.height);
-            self.renderer
-                .render_source_into_texture(source, view)
-                .map_err(|e| Stage::Paint.failed(e))?;
-        }
-        Self::blit(device, target, &texture.texture);
-        Self::present_surface(device, texture, &window.handle)?;
+        let view = if let Some(view) = &rendered {
+            view
+        } else {
+            paint(&target.view)?;
+            &target.view
+        };
+        Self::blit(cx, device, target, view, &texture.texture)?;
+        Self::present_surface(cx, device, texture, &window.handle)?;
         // Request one follow-up for a usable but suboptimal texture. If the
         // replacement is also suboptimal, wait for a normal redraw.
         if suboptimal && !reconfigured {
@@ -1465,33 +1538,57 @@ impl GpuBackend {
         Ok(Frame::Presented)
     }
 
-    fn blit(handle: &DeviceHandle, target: &BlitTarget, surface_texture: &wgpu::Texture) {
-        let mut encoder = handle
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+    fn blit(
+        cx: &RenderContext,
+        handle: &DeviceHandle,
+        target: &BlitTarget,
+        view: &wgpu::TextureView,
+        surface_texture: &wgpu::Texture,
+    ) -> Result<(), Failure> {
+        let device = &handle.device;
+        cx.checked(device, Stage::Submit, || {
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("Surface Blit"),
             });
-        target.blitter.copy(
-            &mut encoder,
-            &target.binding,
-            &surface_texture.create_view(&wgpu::TextureViewDescriptor::default()),
-        );
-        handle.queue.submit([encoder.finish()]);
+            // Surface repair can replace the pipeline and its implicit bind group
+            // layout after painting. Bind the saved frame to the new pipeline only
+            // in that case, keeping the usual frame allocation-free.
+            let repaired;
+            let binding = if view == &target.view {
+                &target.binding
+            } else {
+                repaired = target.blitter.bind(device, view);
+                &repaired
+            };
+            target.blitter.copy(
+                &mut encoder,
+                binding,
+                &surface_texture.create_view(&wgpu::TextureViewDescriptor::default()),
+            );
+            handle.queue.submit([encoder.finish()]);
+        })
     }
 
-    fn present_surface(
+    pub(crate) fn present_surface(
+        cx: &RenderContext,
         handle: &DeviceHandle,
         surface_texture: wgpu::SurfaceTexture,
         window: &WindowHandle,
     ) -> Result<(), Failure> {
-        window.pre_present_notify();
-        handle.queue.present(surface_texture);
-        let _render_poll_span =
-            tracing::info_span!("Waiting for GPU to finish rendering").entered();
-        handle
-            .device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|e| Stage::Poll.failed(e))?;
+        let device = &handle.device;
+        cx.checked(device, Stage::Present, || {
+            window.pre_present_notify();
+            handle.queue.present(surface_texture);
+        })?;
+        // WGPU can make a device error fatal inside poll. Recovery relies
+        // on submission and the loss callback instead of an explicit wait.
+        if cx.loss.is_none() {
+            let _render_poll_span =
+                tracing::info_span!("Waiting for GPU to finish rendering").entered();
+            device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .map_err(|e| Stage::Poll.failed(e))?;
+        }
         Ok(())
     }
 }

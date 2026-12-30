@@ -119,6 +119,8 @@ pub trait AppDriver {
     /// Explicit CPU selection and initial setup failures skip this callback.
     /// Use [`MasonryAppParams::with_on_cpu_fallback`] to retire GPU resources if a
     /// subsequent operation switches all windows to software presentation.
+    /// Under either fallback policy, leave the device-loss callback installed
+    /// by Masonry in place so that it can recover from an unexpected loss.
     ///
     /// [`MasonryAppParams::with_on_cpu_fallback`]: crate::MasonryAppParams::with_on_cpu_fallback
     fn on_wgpu_ready(&mut self, _wgpu: &WgpuContext<'_>) {}

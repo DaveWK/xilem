@@ -4,6 +4,7 @@
 use winit::window::WindowId as HandleId;
 
 use crate::WindowId;
+use crate::device_loss::DeviceLost;
 
 /// The type of the event loop used by Masonry.
 ///
@@ -31,6 +32,8 @@ pub struct RecoveryEvent(pub(crate) Recovery);
 
 #[derive(Debug)]
 pub(crate) enum Recovery {
+    /// WGPU reported a loss for the device used by this window.
+    DeviceLost(WindowId, DeviceLost),
     /// Draw the first software frame, even without a native redraw request.
     FirstCpuFrame(WindowId, HandleId),
 }
@@ -49,10 +52,10 @@ pub enum MasonryUserEvent {
     ///
     /// Higher-level GUI frameworks may send these to winit from background threads to wake up the event loop.
     WakeUp(WakeUpEvent),
-    /// Masonry has to recover from a graphics failure.
+    /// Masonry has to recover from a graphics failure, such as a lost device.
     ///
     /// Forward these to [`MasonryApp`](crate::MasonryApp) even after a window
-    /// closes.
+    /// closes. The device is shared by all windows.
     Recovery(RecoveryEvent),
 }
 

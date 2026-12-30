@@ -16,6 +16,8 @@ pub enum RenderStage {
     Adapter,
     /// Requesting a logical device.
     Device,
+    /// WGPU reported the loss of the shared device.
+    DeviceLost,
     /// Constructing the texture renderer.
     Renderer,
     /// Creating a native surface.
@@ -32,6 +34,8 @@ pub enum RenderStage {
     Acquire,
     /// Painting the frame.
     Paint,
+    /// Encoding or submitting GPU commands.
+    Submit,
     /// Presenting a GPU or software frame.
     Present,
     /// Waiting for GPU work to finish.
@@ -44,7 +48,9 @@ pub enum RenderStage {
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct RenderError {
-    /// The window whose operation failed.
+    /// The window whose operation failed. For an asynchronous device loss
+    /// this identifies the window used to select the device, which may have
+    /// already closed. All windows share the device.
     pub window_id: WindowId,
     /// The failed operation.
     pub stage: RenderStage,

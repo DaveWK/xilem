@@ -90,7 +90,23 @@ impl<G> Backend<G> {
                 {
                     return Err(failure.at(window_id));
                 }
-                Err(failure) => self.recover(policy, failure.at(window_id), notify),
+                Err(failure) => {
+                    // Loss can be reported at any point, including after submission.
+                    // Only retry a source inline if we failed before painting it.
+                    let retry = matches!(
+                        failure.stage,
+                        RenderStage::Surface
+                            | RenderStage::Format
+                            | RenderStage::Blitter
+                            | RenderStage::Configure
+                            | RenderStage::Target
+                            | RenderStage::Acquire
+                    );
+                    self.recover(policy, failure.at(window_id), notify);
+                    if !retry {
+                        return Ok(Frame::Skipped);
+                    }
+                }
             }
         }
         #[cfg(all(feature = "cpu", not(target_arch = "wasm32")))]
@@ -208,6 +224,80 @@ mod tests {
                 assert_eq!(paints.get(), index + 1);
             }
         }
+    }
+
+    #[test]
+    fn runtime_failure_discards_consumed_source_and_next_frame_uses_cpu() {
+        let first = WindowId::next();
+        let second = WindowId::next();
+        for policy in [RendererPolicy::HardwareOrCpu, RendererPolicy::GpuOrCpu] {
+            for stage in [
+                RenderStage::Acquire,
+                RenderStage::Configure,
+                RenderStage::DeviceLost,
+                RenderStage::Submit,
+                RenderStage::Present,
+            ] {
+                let resource = Rc::new(());
+                let retired = Rc::downgrade(&resource);
+                let mut backend = Backend::Gpu(Box::new(resource));
+                let paints = Cell::new(0);
+                let mut notified = false;
+                let frame = backend
+                    .present(
+                        policy,
+                        first,
+                        &mut |_: &mut dyn PaintSink| paints.set(paints.get() + 1),
+                        |_, source| {
+                            source.take().unwrap().paint_into(&mut Scene::new());
+                            Err(stage.failed("lost after painting"))
+                        },
+                        |_, _| panic!("replayed consumed source"),
+                        |error| {
+                            assert!(retired.upgrade().is_none());
+                            assert_eq!((error.window_id, error.stage), (first, stage));
+                            notified = true;
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(frame, Frame::Skipped);
+                assert_eq!(paints.get(), 1);
+                assert!(notified);
+
+                let frame = backend
+                    .present(
+                        policy,
+                        second,
+                        &mut |_: &mut dyn PaintSink| paints.set(paints.get() + 1),
+                        |_, _| panic!("retried GPU"),
+                        |_, source| {
+                            source.paint_into(&mut Scene::new());
+                            Ok(Frame::Presented)
+                        },
+                        |_| panic!("duplicate fallback"),
+                    )
+                    .unwrap();
+                assert_eq!(frame, Frame::Presented);
+                assert_eq!(paints.get(), 2);
+            }
+        }
+    }
+
+    #[test]
+    fn default_policy_does_not_switch_on_loss() {
+        let mut backend = Backend::Gpu(Box::new(()));
+        let error = backend
+            .present(
+                RendererPolicy::Gpu,
+                WindowId::next(),
+                &mut |_: &mut dyn PaintSink| {},
+                |_, _| Err(RenderStage::DeviceLost.failed("lost")),
+                |_, _| panic!("unexpected software paint"),
+                |_| panic!("unexpected fallback"),
+            )
+            .unwrap_err();
+        assert_eq!(error.stage, RenderStage::DeviceLost);
+        assert!(matches!(backend, Backend::Gpu(_)));
     }
 
     #[test]

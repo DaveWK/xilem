@@ -18,6 +18,7 @@ use winit::event_loop::OwnedDisplayHandle;
 
 use crate::MasonryAppParams;
 use crate::app_driver::WgpuLimits;
+use crate::device_loss::DeviceLoss;
 use crate::render_error::{Failure, RenderStage as Stage};
 
 /// Simple wrapper with convenience methods for Instance.
@@ -25,8 +26,7 @@ use crate::render_error::{Failure, RenderStage as Stage};
 pub(crate) struct RenderContext {
     pub(crate) instance: Instance,
     options: DeviceOptions,
-    /// Report adapter errors, instead of panicking like WGPU's helper.
-    recover: bool,
+    pub(crate) loss: Option<DeviceLoss>,
 }
 
 #[derive(Debug, Default)]
@@ -88,7 +88,7 @@ impl RenderContext {
         Self {
             instance,
             options: params.into(),
-            recover,
+            loss: recover.then(DeviceLoss::default),
         }
     }
 }
@@ -151,6 +151,40 @@ impl DeviceOptions {
 }
 
 impl RenderContext {
+    // Submit the frame before acquiring an image, so that a failed submission
+    // never leaves one behind.
+    pub(crate) fn paint_before_acquire(&self) -> bool {
+        self.loss.is_some()
+    }
+
+    // Keep error scopes local to renderer operations. WGPU reports device
+    // loss separately, sometimes synchronously during the operation itself.
+    pub(crate) fn checked<T>(
+        &self,
+        device: &Device,
+        stage: Stage,
+        call: impl FnOnce() -> T,
+    ) -> Result<T, Failure> {
+        if self.loss.is_none() {
+            return Ok(call());
+        }
+        let check_loss = || self.loss.as_ref().map_or(Ok(()), DeviceLoss::check);
+        check_loss()?;
+        let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
+        let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let result = call();
+        // Always pop all three scopes in reverse order.
+        let validation = pollster::block_on(validation.pop());
+        let internal = pollster::block_on(internal.pop());
+        let oom = pollster::block_on(oom.pop());
+        check_loss()?;
+        match oom.or(internal).or(validation) {
+            Some(error) => Err(stage.failed(error)),
+            None => Ok(result),
+        }
+    }
+
     fn configure_surface(
         &self,
         device: &Device,
@@ -162,8 +196,9 @@ impl RenderContext {
             config.height,
             device.limits().max_texture_dimension_2d,
         )?;
-        surface.configure(device, config);
-        Ok(())
+        self.checked(device, Stage::Configure, || {
+            surface.configure(device, config);
+        })
     }
 
     /// Creates a new surface for the specified window and dimensions.
@@ -225,14 +260,16 @@ impl RenderContext {
             color_space: wgpu::SurfaceColorSpace::Auto,
         };
         self.configure_surface(device, &surface, &config)?;
-        let blitter = blit::Blitter::new(
-            device,
-            format,
-            self.options.renderer_premultiplied,
-            transparent,
-            alpha_mode,
-        );
-        let (view, binding) = create_targets(width, height, device, &blitter);
+        let blitter = self.checked(device, Stage::Blitter, || {
+            blit::Blitter::new(
+                device,
+                format,
+                self.options.renderer_premultiplied,
+                transparent,
+                alpha_mode,
+            )
+        })?;
+        let (view, binding) = self.create_targets(width, height, device, &blitter)?;
         let intermediate = BlitTarget {
             view,
             blitter,
@@ -264,7 +301,7 @@ impl RenderContext {
         self.configure_surface(&device_handle.device, &surface.surface, &surface.config)?;
         let target = &mut surface.intermediate;
         (target.view, target.binding) =
-            create_targets(width, height, &device_handle.device, &target.blitter);
+            self.create_targets(width, height, &device_handle.device, &target.blitter)?;
         Ok(())
     }
 
@@ -355,7 +392,7 @@ impl RenderContext {
                     None => "no compatible integrated or discrete GPU".to_owned(),
                 })
             })?
-        } else if !self.recover {
+        } else if self.loss.is_none() {
             wgpu::util::initialize_adapter_from_env_or_default(&self.instance, compatible_surface)
                 .await
                 .map_err(|e| Stage::Adapter.failed(e))?
@@ -382,7 +419,7 @@ impl RenderContext {
                 .await
                 .map_err(|e| Stage::Adapter.failed(e))?
         };
-        if self.recover {
+        if self.loss.is_some() {
             let info = adapter.get_info();
             tracing::info!(name = %info.name, device_type = ?info.device_type, backend = ?info.backend, "Selected WGPU adapter");
         }
@@ -401,36 +438,39 @@ impl RenderContext {
         };
         Ok((device_handle, surface))
     }
-}
 
-/// Classic Vello requires storage binding. Other renderers may need
-/// the blitter to convert between color formats or alpha encodings.
-fn create_targets(
-    width: u32,
-    height: u32,
-    device: &Device,
-    blitter: &blit::Blitter,
-) -> (TextureView, wgpu::BindGroup) {
-    let target_texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: None,
-        size: wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        usage: TextureUsages::STORAGE_BINDING
-            | TextureUsages::TEXTURE_BINDING
-            | TextureUsages::COPY_DST
-            | TextureUsages::RENDER_ATTACHMENT,
-        format: TextureFormat::Rgba8Unorm,
-        view_formats: &[],
-    });
-    let target_view = target_texture.create_view(&wgpu::TextureViewDescriptor::default());
-    let binding = blitter.bind(device, &target_view);
-    (target_view, binding)
+    /// Classic Vello requires storage binding. Other renderers may need
+    /// the blitter to convert between color formats or alpha encodings.
+    fn create_targets(
+        &self,
+        width: u32,
+        height: u32,
+        device: &Device,
+        blitter: &blit::Blitter,
+    ) -> Result<(TextureView, wgpu::BindGroup), Failure> {
+        self.checked(device, Stage::Target, || {
+            let target_texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                usage: TextureUsages::STORAGE_BINDING
+                    | TextureUsages::TEXTURE_BINDING
+                    | TextureUsages::COPY_DST
+                    | TextureUsages::RENDER_ATTACHMENT,
+                format: TextureFormat::Rgba8Unorm,
+                view_formats: &[],
+            });
+            let target_view = target_texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let binding = blitter.bind(device, &target_view);
+            (target_view, binding)
+        })
+    }
 }
 
 // Preserve enumeration order among equally preferred physical devices.

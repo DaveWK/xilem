@@ -1,7 +1,7 @@
 // Copyright 2026 the Xilem Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Native presentation and fallback, on an isolated X server with Lavapipe.
+//! Native presentation and recovery, on an isolated X server with Lavapipe.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -26,6 +26,13 @@ enum Case {
     InitialSurface,
     SecondWindow,
     Resize,
+    PresentMode,
+    Submit,
+    LossDuringFrame,
+    DestroyAfterAcquire,
+    DestroyBeforePresent,
+    LossSuspended,
+    DeviceLost,
     ZeroSize,
 }
 
@@ -112,6 +119,7 @@ impl tracing::Subscriber for Warnings {
 struct Probe {
     proxy: EventLoopProxy,
     completed: bool,
+    pending_loss: Option<(MasonryApp, Driver, Case, WindowId)>,
 }
 
 fn window(width: u32) -> NewWindow {
@@ -181,11 +189,25 @@ impl Probe {
         }
         let ready = matches!(
             case,
-            Case::Default | Case::ZeroSize | Case::SecondWindow | Case::Resize
+            Case::Default
+                | Case::ZeroSize
+                | Case::SecondWindow
+                | Case::Resize
+                | Case::PresentMode
+                | Case::Submit
+                | Case::LossDuringFrame
+                | Case::DestroyAfterAcquire
+                | Case::DestroyBeforePresent
+                | Case::LossSuspended
+                | Case::DeviceLost
         );
         assert_eq!(driver.ready.get(), usize::from(ready), "{case:?}");
 
         if ready {
+            assert!(
+                matches!(&app.inner.backend, Backend::Gpu(gpu) if gpu.render_cx.loss.is_some() == (case != Case::Default)),
+                "device loss handling must be opt-in for {case:?}"
+            );
             assert_eq!(
                 app.inner.try_redraw(handle).unwrap(),
                 Frame::Presented,
@@ -255,7 +277,117 @@ impl Probe {
             }
         }
         let mut affected = id;
-        if case == Case::SecondWindow {
+        let mut queued_loss = None;
+        if matches!(case, Case::DestroyAfterAcquire | Case::DestroyBeforePresent) {
+            let Backend::Gpu(gpu) = &app.inner.backend else {
+                panic!("expected GPU before teardown");
+            };
+            let mut cleanup = AcquiredImage::default();
+            let frame = gpu.surfaces[&handle].surface.get_current_texture();
+            cleanup.track(&frame);
+            assert!(
+                cleanup.0.is_some(),
+                "test requires a live swapchain texture"
+            );
+            gpu.device.device.destroy();
+            if case == Case::DestroyBeforePresent {
+                use wgpu::CurrentSurfaceTexture as Current;
+                let (Current::Success(frame) | Current::Suboptimal(frame)) = frame else {
+                    panic!("expected an acquired frame");
+                };
+                gpu.device.queue.present(frame);
+            } else {
+                drop(frame);
+            }
+            drop(cleanup);
+            drop(app);
+            assert!(
+                driver.fallback.get().is_none(),
+                "unexpected teardown notification"
+            );
+            return;
+        }
+        if matches!(case, Case::DeviceLost | Case::LossSuspended) {
+            // X11 readback is undefined for pixels covered by another window.
+            for y in [0, 128] {
+                let mut other = window(192);
+                other.attributes = other
+                    .attributes
+                    .with_position(winit::dpi::PhysicalPosition::new(288, y));
+                app.inner.create_window(event_loop, other);
+            }
+            app.inner.process_signals(event_loop, &mut *app.app_driver);
+            let Backend::Gpu(gpu) = &app.inner.backend else {
+                panic!("expected GPU before loss");
+            };
+            assert_eq!(gpu.surfaces.len(), 3, "all three windows must start on GPU");
+            // Inject at the callback boundary. Device::destroy would report
+            // intentional teardown, not a driver reset.
+            let proxy = self.proxy.clone();
+            let report = gpu
+                .render_cx
+                .loss
+                .as_ref()
+                .unwrap()
+                .callback(id, move |event| {
+                    proxy.send_event(event).unwrap();
+                });
+            if case == Case::LossSuspended {
+                app.suspended(event_loop);
+                app.inner.create_window(event_loop, window(192));
+            } else {
+                for window in app.inner.windows.values() {
+                    window.handle.pre_present_notify();
+                }
+            }
+            report(wgpu::DeviceLostReason::Unknown, "injected reset".into());
+            app.inner.close_window(id);
+            assert!(
+                driver.fallback.get().is_none(),
+                "fallback ran outside user_event"
+            );
+            self.pending_loss = Some((app, driver, case, id));
+            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                Instant::now() + std::time::Duration::from_secs(10),
+            ));
+            return;
+        } else if matches!(case, Case::Submit | Case::LossDuringFrame) {
+            let Backend::Gpu(gpu) = &app.inner.backend else {
+                panic!("expected GPU before submission");
+            };
+            if case == Case::Submit {
+                // Trigger a real validation error during renderer submission.
+                gpu.surfaces[&handle].intermediate.view.texture().destroy();
+            } else {
+                // Drain prior work on the healthy test device so the next
+                // submission deterministically fires the injected callback.
+                gpu.device
+                    .device
+                    .poll(wgpu::PollType::wait_indefinitely())
+                    .unwrap();
+                // Hold the wakeup until the new backend has presented a frame.
+                let (tx, rx) = mpsc::channel();
+                let report = gpu
+                    .render_cx
+                    .loss
+                    .as_ref()
+                    .unwrap()
+                    .callback(id, move |event| tx.send(event).unwrap());
+                gpu.device.queue.on_submitted_work_done(move || {
+                    report(wgpu::DeviceLostReason::Unknown, "in-flight reset".into());
+                });
+                queued_loss = Some(rx);
+            }
+            assert_eq!(
+                app.inner.try_redraw(handle).unwrap(),
+                Frame::Skipped,
+                "failed submission must discard the frame"
+            );
+            assert!(
+                matches!(&app.inner.backend, Backend::Cpu(cpu) if !cpu.has_surface(handle)),
+                "replayed a consumed frame"
+            );
+        } else if case == Case::SecondWindow {
             let second = window(wide);
             affected = second.id;
             app.inner.create_window(event_loop, second);
@@ -270,20 +402,24 @@ impl Probe {
                 matches!(&app.inner.backend, Backend::Cpu(cpu) if !cpu.has_surface(second_handle)),
                 "closed surface retained"
             );
-        } else if case == Case::Resize {
-            // A resize error has to present this source on CPU, without
-            // another layout or waiting for the next event.
-            app.inner
-                .window_mut(id)
-                .render_root()
-                .handle_window_event(WindowEvent::Resize(PhysicalSize::new(wide, 64)));
-            assert_eq!(
-                app.inner.try_redraw(handle).unwrap(),
-                Frame::Presented,
-                "resize error in the frame"
-            );
+        } else if matches!(case, Case::Resize | Case::PresentMode) {
+            // Trigger actual wgpu validation inside Surface::configure.
+            let Backend::Gpu(gpu) = &mut app.inner.backend else {
+                panic!("expected a GPU");
+            };
+            gpu.surfaces.get_mut(&handle).unwrap().config.view_formats =
+                vec![wgpu::TextureFormat::R32Float];
+            if case == Case::PresentMode {
+                app.set_present_mode(id, wgpu::PresentMode::AutoVsync);
+                assert!(
+                    matches!(app.inner.backend, Backend::Cpu(_)),
+                    "present mode failure did not switch"
+                );
+            }
         }
 
+        // A resize error has to present this source exactly once on CPU,
+        // without another layout or waiting for the next event.
         let window = app.inner.window_mut(id);
         *window.base_color() = Color::from_rgb8(0x12, 0x34, 0x56);
         window
@@ -294,11 +430,16 @@ impl Probe {
             Frame::Presented,
             "recovered frame for {case:?}"
         );
+        if let Some(rx) = queued_loss {
+            app.user_event(event_loop, rx.try_recv().unwrap());
+        }
         let expected = match case {
             Case::NoDriver => Some(Stage::Surface),
             Case::Hardware | Case::Adapter => Some(Stage::Adapter),
             Case::Device => Some(Stage::Device),
             Case::Renderer => Some(Stage::Renderer),
+            Case::Submit => Some(Stage::Submit),
+            Case::LossDuringFrame => Some(Stage::DeviceLost),
             Case::Cpu | Case::ForceCpu => None,
             _ => Some(Stage::Configure),
         };
@@ -358,12 +499,89 @@ impl ApplicationHandler<MasonryUserEvent> for Probe {
                 Case::InitialSurface,
                 Case::SecondWindow,
                 Case::Resize,
+                Case::PresentMode,
+                Case::Submit,
+                Case::LossDuringFrame,
+                Case::DestroyAfterAcquire,
+                Case::DestroyBeforePresent,
             ] {
                 self.exercise(event_loop, case);
             }
+            self.exercise(event_loop, Case::DeviceLost);
+            return;
         }
         self.completed = true;
         event_loop.exit();
+    }
+
+    fn new_events(&mut self, _: &ActiveEventLoop, cause: StartCause) {
+        assert!(
+            !matches!(cause, StartCause::ResumeTimeReached { .. }),
+            "timed out waiting for recovery"
+        );
+    }
+
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: MasonryUserEvent) {
+        let Some((app, driver, case, origin)) = &mut self.pending_loss else {
+            return;
+        };
+        let case = *case;
+        let MasonryUserEvent::Recovery(RecoveryEvent(recovery)) = &event else {
+            return;
+        };
+        let &Recovery::FirstCpuFrame(id, handle) = recovery else {
+            app.user_event(event_loop, event);
+            assert_eq!(
+                driver.fallback.get(),
+                Some((*origin, Stage::DeviceLost)),
+                "lost the originating window or failure stage"
+            );
+            let Backend::Cpu(cpu) = &app.inner.backend else {
+                panic!("device loss did not switch all windows");
+            };
+            assert_eq!(
+                app.inner.windows.len(),
+                2,
+                "surviving windows must stay open"
+            );
+            for (handle, window) in &mut app.inner.windows {
+                assert!(!cpu.has_surface(*handle), "painted before a fresh frame");
+                *window.base_color() = Color::from_rgb8(0x12, 0x34, 0x56);
+            }
+            if case == Case::LossSuspended {
+                assert!(app.is_suspended(), "loss resumed the application");
+                app.resumed(event_loop);
+                assert_eq!(app.inner.windows.len(), 3, "missing queued window");
+            }
+            return;
+        };
+        // Earlier cases shared the event loop and have already closed.
+        if app.inner.window_id_to_handle_id.get(&id) != Some(&handle) {
+            return;
+        }
+        app.user_event(event_loop, event);
+        // If a native redraw or an earlier wakeup already committed this
+        // window, another private event must not paint it again.
+        *app.inner.window_mut(id).base_color() = Color::from_rgb8(0xff, 0, 0);
+        app.user_event(event_loop, Recovery::FirstCpuFrame(id, handle).into());
+        let Backend::Cpu(cpu) = &mut app.inner.backend else {
+            panic!("retried GPU");
+        };
+        assert_eq!(
+            cpu.fetch_pixels(handle).last().unwrap() & 0xffffff,
+            0x123456,
+            "missing or repeated software paint in {handle:?}"
+        );
+        if app.inner.windows.keys().all(|id| cpu.has_surface(*id)) {
+            assert_eq!(driver.ready.get(), 1, "published a second device");
+            if case == Case::DeviceLost {
+                self.pending_loss = None;
+                self.exercise(event_loop, Case::LossSuspended);
+            } else {
+                self.completed = true;
+                event_loop.exit();
+            }
+        }
     }
 
     // Simulate Wayland withholding RedrawRequested after a failed present.
@@ -386,6 +604,7 @@ fn gpu_fallback_x11() {
     let mut probe = Probe {
         proxy: event_loop.create_proxy(),
         completed: false,
+        pending_loss: None,
     };
     event_loop.run_app(&mut probe).unwrap();
     assert!(probe.completed, "probe did not run");
