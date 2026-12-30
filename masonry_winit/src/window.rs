@@ -14,10 +14,90 @@ use masonry_core::core::{DefaultProperties, NewWidget, Widget};
 use masonry_core::peniko::Color;
 use tracing::field::DisplayValue;
 use ui_events_winit::WindowEventReducer;
-use winit::dpi::PhysicalSize;
-use winit::window::{Window as WindowHandle, WindowAttributes};
+use winit::dpi::{LogicalPosition, PhysicalSize};
+use winit::window::{
+    Fullscreen, ResizeDirection, UserAttentionType, Window as WindowHandle, WindowAttributes,
+};
 
 use crate::native_input::ImeState;
+
+/// A one-shot request to the native window manager.
+///
+/// Use [`Window::command`] on the target window. Support varies by platform,
+/// and the window manager can defer or ignore requests. In particular, a
+/// toggle uses the current native state, which may still reflect an earlier
+/// request. Prefer explicit setters when the desired state is known.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum WindowCommand {
+    /// Enter borderless fullscreen on the current monitor, or exit fullscreen.
+    SetFullscreen(bool),
+    /// Leave fullscreen if active, otherwise enter borderless fullscreen.
+    ToggleFullscreen,
+    /// Request keyboard focus for a visible, unminimized window.
+    Focus,
+    /// Request attention, or pass `None` to cancel a previous request.
+    RequestUserAttention(Option<UserAttentionType>),
+    /// Show or hide the window.
+    SetVisible(bool),
+    /// Minimize or restore the window.
+    SetMinimized(bool),
+    /// Maximize or restore the window.
+    SetMaximized(bool),
+    /// Toggle the native maximized state.
+    ToggleMaximized,
+    /// Begin a native move during a pointer press.
+    DragWindow,
+    /// Begin a native resize during a pointer press on the given edge or corner.
+    DragResizeWindow(ResizeDirection),
+    /// Show the system menu at a window-relative position in logical pixels.
+    ShowWindowMenu(LogicalPosition<f64>),
+    /// Request background blur. This does not enable transparency.
+    SetBlur(bool),
+}
+
+impl WindowCommand {
+    fn apply(self, handle: &WindowHandle) {
+        match self {
+            Self::SetFullscreen(enabled) => {
+                handle.set_fullscreen(enabled.then_some(Fullscreen::Borderless(None)));
+            }
+            Self::ToggleFullscreen => {
+                Self::SetFullscreen(handle.fullscreen().is_none()).apply(handle);
+            }
+            Self::Focus => handle.focus_window(),
+            Self::RequestUserAttention(kind) => handle.request_user_attention(kind),
+            Self::SetVisible(visible) => handle.set_visible(visible),
+            Self::SetMinimized(minimized) => handle.set_minimized(minimized),
+            Self::SetMaximized(maximized) => handle.set_maximized(maximized),
+            Self::ToggleMaximized => Self::SetMaximized(!handle.is_maximized()).apply(handle),
+            Self::DragWindow => {
+                if let Err(error) = handle.drag_window() {
+                    tracing::debug!(%error, "Window drag request failed");
+                }
+            }
+            Self::DragResizeWindow(direction) => {
+                if let Err(error) = handle.drag_resize_window(direction) {
+                    tracing::debug!(%error, "Window resize drag request failed");
+                }
+            }
+            Self::ShowWindowMenu(position) => handle.show_window_menu(position),
+            Self::SetBlur(blur) => handle.set_blur(blur),
+        }
+    }
+}
+
+// A window scheduled for its first frame starts hidden. Show it before
+// requests like focus unless the app explicitly controls visibility.
+fn first_frame_commands(commands: Vec<WindowCommand>) -> impl Iterator<Item = WindowCommand> {
+    let explicit = commands
+        .iter()
+        .any(|cmd| matches!(cmd, WindowCommand::SetVisible(_)));
+    (!explicit)
+        .then_some(WindowCommand::SetVisible(true))
+        .into_iter()
+        .chain(commands)
+}
 
 /// Per-Window state
 pub struct Window {
@@ -28,6 +108,7 @@ pub struct Window {
     pub(crate) ime: ImeState,
     pub(crate) render_root: RenderRoot,
     pub(crate) base_color: Color,
+    first_frame: Option<Vec<WindowCommand>>,
 }
 
 /// A container for a window yet to be created.
@@ -80,6 +161,7 @@ impl Window {
         signal_sender: Sender<(WindowId, RenderRootSignal)>,
         default_properties: Arc<DefaultProperties>,
         base_color: Color,
+        visible: bool,
         size: PhysicalSize<u32>,
         scale_factor: f64,
     ) -> Self {
@@ -104,6 +186,27 @@ impl Window {
                 },
             ),
             base_color,
+            first_frame: visible.then(Vec::new),
+        }
+    }
+
+    /// Send a [`WindowCommand`] to this window.
+    ///
+    /// For initially visible windows, requests before the first frame are
+    /// applied in order after drawing it, to avoid showing an unpainted window.
+    pub fn command(&mut self, command: WindowCommand) {
+        if let Some(pending) = &mut self.first_frame {
+            pending.push(command);
+        } else {
+            command.apply(&self.handle);
+        }
+    }
+
+    pub(crate) fn show_after_first_frame(&mut self) {
+        if let Some(pending) = self.first_frame.take() {
+            for command in first_frame_commands(pending) {
+                command.apply(&self.handle);
+            }
         }
     }
 
@@ -188,5 +291,26 @@ impl WindowId {
     /// A serialized representation of the `WindowId` for debugging purposes.
     pub fn trace(self) -> DisplayValue<NonZeroU64> {
         tracing::field::display(self.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use WindowCommand::*;
+
+    #[test]
+    fn first_frame_respects_explicit_visibility_and_preserves_order() {
+        let startup = |commands| first_frame_commands(commands).collect::<Vec<_>>();
+        assert_eq!(startup(vec![]), [SetVisible(true)]);
+        assert_eq!(startup(vec![Focus]), [SetVisible(true), Focus]);
+        assert_eq!(
+            startup(vec![SetFullscreen(true), SetVisible(false)]),
+            [SetFullscreen(true), SetVisible(false)]
+        );
+        assert_eq!(
+            startup(vec![SetVisible(true), SetMaximized(true), Focus]),
+            [SetVisible(true), SetMaximized(true), Focus]
+        );
     }
 }

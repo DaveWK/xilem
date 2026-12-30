@@ -27,7 +27,7 @@ use winit::window::{Window as WindowHandle, WindowId as HandleId};
 use crate::clipboard::SystemClipboard;
 use crate::native_input::{ImeRequest, is_input};
 use crate::vello_util::{DeviceHandle, RenderContext, RenderSurface};
-use crate::window::{NewWindow, Window, WindowId};
+use crate::window::{NewWindow, Window, WindowCommand, WindowId};
 use crate::winit_types::WakeUpEvent;
 use crate::{
     AppDriver, Clipboard, ClipboardError, ClipboardKind, ClipboardProvider, DriverCtx, EventLoop,
@@ -726,6 +726,7 @@ impl MasonryAppInner {
             self.signal_sender.clone(),
             self.default_properties.clone(),
             new_window.base_color,
+            visible,
             size,
             scale_factor,
         );
@@ -836,9 +837,7 @@ impl MasonryAppInner {
                     // TODO
                     need_redraw.insert(*handle_id);
                 }
-                RenderRootSignal::TakeFocus => {
-                    handle.focus_window();
-                }
+                RenderRootSignal::TakeFocus => window.command(WindowCommand::Focus),
                 RenderRootSignal::SetCursor(cursor) => {
                     if let Some(icon) = cursor {
                         handle.set_cursor(icon);
@@ -854,26 +853,19 @@ impl MasonryAppInner {
                 RenderRootSignal::SetTitle(title) => {
                     handle.set_title(&title);
                 }
-                RenderRootSignal::DragWindow => {
-                    // TODO - Handle return value?
-                    let _ = handle.drag_window();
-                }
+                RenderRootSignal::DragWindow => window.command(WindowCommand::DragWindow),
                 RenderRootSignal::DragResizeWindow(direction) => {
-                    // TODO - Handle return value?
-                    let direction = masonry_resize_direction_to_winit(direction);
-                    let _ = handle.drag_resize_window(direction);
+                    window.command(WindowCommand::DragResizeWindow(
+                        masonry_resize_direction_to_winit(direction),
+                    ));
                 }
-                RenderRootSignal::ToggleMaximized => {
-                    handle.set_maximized(!handle.is_maximized());
-                }
-                RenderRootSignal::Minimize => {
-                    handle.set_minimized(true);
-                }
+                RenderRootSignal::ToggleMaximized => window.command(WindowCommand::ToggleMaximized),
+                RenderRootSignal::Minimize => window.command(WindowCommand::SetMinimized(true)),
                 RenderRootSignal::Exit => {
                     event_loop.exit();
                 }
                 RenderRootSignal::ShowWindowMenu(position) => {
-                    handle.show_window_menu(position);
+                    window.command(WindowCommand::ShowWindowMenu(position));
                 }
                 RenderRootSignal::WidgetSelectedInInspector(widget_id) => {
                     let Some(widget) = window.render_root.get_widget(widget_id) else {
@@ -904,7 +896,7 @@ impl MasonryAppInner {
         for handle_id in std::mem::take(&mut self.need_first_frame) {
             self.redraw_window(handle_id);
             let window = self.windows.get_mut(&handle_id).unwrap();
-            window.handle.set_visible(true);
+            window.show_after_first_frame();
         }
 
         // App logic and layout can move a caret without a native input event.
